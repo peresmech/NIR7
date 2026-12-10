@@ -18,6 +18,7 @@
       width:100%; padding:12px; border:1px solid #d9e3ed; border-radius:8px; }
     .shared-point input,.shared-point select { box-sizing:border-box; width:100%; margin:0; }
     .shared-point p { grid-column:1/-1; margin:0; color:#63788d; font-size:13px; }
+    .shared-point label { display:grid; gap:4px; color:#52677b; font-size:13px; }
     .map-picker { display:none; width:100%; height:320px; border:1px solid #ccd8e5; }
     .map-picker.open { display:block; }
     .ok { color:#18794e; } .error { color:#b42318; }
@@ -27,6 +28,9 @@
   </style>
 </head>
 <body>
+  <datalist id="riverSuggestions">
+    {% for river in rivers %}<option value="{{ river }}">{% endfor %}
+  </datalist>
   <header><strong>Администрирование</strong><div><a href="/">К приложению</a> &nbsp; <a href="/logout">Выход</a></div></header>
   <main>
     <h2>Загрузка гидрологических данных</h2>
@@ -36,21 +40,46 @@
       <label for="csvFiles">Выберите один или несколько CSV-файлов</label>
       <input id="csvFiles" type="file" name="csv_files" accept=".csv,text/csv" multiple required>
       <div class="shared-point">
-        <p>Если выбранные файлы относятся к одной точке, задайте координаты:
-          все они привяжутся к объекту. Можно ввести общее название; если его
-          оставить пустым, название возьмётся из имени первого файла.</p>
+        <p>Укажите реку и тип объекта для файлов. Выберите существующий объект,
+          чтобы добавить к нему данные; или укажите общее название и координаты,
+          чтобы связать выбранные файлы с одной новой точкой.</p>
+        <label>Добавить данные к существующему объекту
+          <select id="sharedStationId" name="shared_station_id">
+            <option value="">Создать или найти объект по названию</option>
+            {% for station in all_stations %}
+            <option value="{{ station.station_id }}"
+              data-name="{{ station.display_name }}"
+              data-river="{{ station.river or '' }}"
+              data-type="{{ station.object_type or 'hub' }}"
+              data-lat="{{ station.lat if station.lat is not none else '' }}"
+              data-lon="{{ station.lon if station.lon is not none else '' }}"
+              data-region="{{ station.region or '' }}"
+              {% if station.station_id == selected_station_id %}selected{% endif %}>
+              {{ station.display_name }} · {{ station.river or "Река не указана" }}
+            </option>
+            {% endfor %}
+          </select>
+        </label>
         <input name="shared_station_name" placeholder="Общее название объекта (необязательно)">
-        <select name="shared_object_type" aria-label="Тип общего объекта">
-          <option value="">Тип определить по первому файлу</option>
+        <label>Река
+          <input id="sharedRiver" name="shared_river" list="riverSuggestions"
+                 placeholder="Например, Волга" required>
+        </label>
+        <label>Тип объекта
+        <select id="sharedObjectType" name="shared_object_type" aria-label="Тип общего объекта" required>
+          <option value="">Выберите тип объекта</option>
           <option value="hub">Гидроузел</option>
           <option value="post">Гидропост</option>
         </select>
+        </label>
         <input id="sharedLat" name="shared_lat" type="number" step="any" placeholder="Широта">
         <input id="sharedLon" name="shared_lon" type="number" step="any" placeholder="Долгота">
-        <select name="shared_region" aria-label="Область или регион общей точки">
+        <label>Область или регион
+        <select id="sharedRegion" name="shared_region" aria-label="Область или регион общей точки">
           <option value="">Область или регион (необязательно)</option>
           {% for region in regions %}<option value="{{ region }}">{{ region }}</option>{% endfor %}
         </select>
+        </label>
         <button id="sharedMapButton" type="button">Выбрать точку на карте</button>
       </div>
       <iframe id="sharedMapPicker" class="map-picker" title="Выбор координат общей точки"
@@ -58,7 +87,9 @@
       <button type="submit">Загрузить файлы</button>
     </form>
     <p>Объект, показатель, даты и факт/прогноз определяются по имени файла
-      и заголовкам. Если в CSV есть столбцы <code>lat/lon</code> или
+      и заголовкам, но реку и тип объекта обязательно задайте выше. Для гидроузла
+      доступны расход и уровни бьефов, для гидропоста — уровень воды.
+      Если в CSV есть столбцы <code>lat/lon</code> или
       <code>широта/долгота</code>, координаты добавляются автоматически.
       Для пакета файлов координаты можно указать выше или выбрать точку на карте.
       Без координат новый объект не появится на карте.
@@ -67,6 +98,34 @@
       ошибка в одном не отменяет остальные.</p>
     <script>
       const sharedPicker = document.getElementById("sharedMapPicker");
+        const stationSelect = document.getElementById("sharedStationId");
+        const nameInput = document.querySelector('[name="shared_station_name"]');
+        const riverInput = document.getElementById("sharedRiver");
+        const typeSelect = document.getElementById("sharedObjectType");
+        const latitudeInput = document.getElementById("sharedLat");
+        const longitudeInput = document.getElementById("sharedLon");
+        const regionSelect = document.getElementById("sharedRegion");
+        stationSelect.addEventListener("change", function() {
+          const option = stationSelect.selectedOptions[0];
+          if (!option || !option.value) {
+            nameInput.value = "";
+            riverInput.value = "";
+            typeSelect.value = "";
+            latitudeInput.value = "";
+            longitudeInput.value = "";
+            regionSelect.value = "";
+            return;
+          }
+          nameInput.value = option.dataset.name;
+          riverInput.value = option.dataset.river;
+          typeSelect.value = option.dataset.type;
+          latitudeInput.value = option.dataset.lat;
+          longitudeInput.value = option.dataset.lon;
+          regionSelect.value = option.dataset.region;
+        });
+        if (stationSelect.value) {
+          stationSelect.dispatchEvent(new Event("change"));
+        }
       document.getElementById("sharedMapButton").addEventListener("click", function() {
         sharedPicker.classList.toggle("open");
         if (sharedPicker.classList.contains("open")) {
@@ -100,20 +159,32 @@
       {% endfor %}
     </table>
 
+    <h3>Перенос данных между экземплярами</h3>
+    <p>Сжатый пакет содержит объекты, справочник показателей и наблюдения. Пароли,
+      ключи доступа и журналы в него не включаются. Импорт объединяет данные:
+      совпадающие записи наблюдений обновляются, остальные остаются на месте.</p>
+    <p><a href="/admin/data-export">Скачать переносимый пакет HydroGIS (.json.gz)</a></p>
+    <form method="post" action="/admin/data-import" enctype="multipart/form-data">
+      <label for="bundleFile">Импортировать пакет HydroGIS (.json или .json.gz)</label>
+      <input id="bundleFile" name="bundle" type="file" accept=".json,.gz,application/json,application/gzip" required>
+      <button type="submit">Импортировать пакет</button>
+    </form>
+
     <h3>Добавить объект вручную</h3>
     <p>Если в CSV не было координат, импорт создаёт объект без координат. Их можно добавить здесь.</p>
     <form method="post" action="/admin/station">
       <input type="hidden" name="return_to" value="/admin">
       <input name="station_id" placeholder="Код объекта" required>
       <input name="display_name" placeholder="Название" required>
-      <input name="river" placeholder="Река">
+      <input name="river" list="riverSuggestions" placeholder="Река" required>
       <select name="region" aria-label="Область или регион">
         <option value="">Область или регион</option>
         {% for region in regions %}<option value="{{ region }}">{{ region }}</option>{% endfor %}
       </select>
       <input name="lat" type="number" step="0.000001" placeholder="Широта" required>
       <input name="lon" type="number" step="0.000001" placeholder="Долгота" required>
-      <select name="object_type">
+      <select name="object_type" required>
+        <option value="">Тип объекта</option>
         <option value="hub">Гидроузел</option>
         <option value="post">Гидропост</option>
       </select>

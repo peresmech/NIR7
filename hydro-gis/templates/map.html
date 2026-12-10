@@ -8,11 +8,24 @@
     html,body,#map { width:100%;height:100%;margin:0;background-color:#e7edf0; }
     .leaflet-popup-content { line-height:1.55; }
     .leaflet-control-attribution { font-size:10px; }
+    .leaflet-control-layers-toggle { background-image:none!important; position:relative; }
+    .leaflet-control-layers-toggle::before {
+      content:""; position:absolute; left:10px; top:10px; width:15px; height:2px;
+      background:#52677b; box-shadow:0 6px #52677b,0 12px #52677b;
+    }
+    .station-label { color:#17324b!important; font-weight:700; font-size:12px;
+      text-shadow:-1px -1px 2px white,1px -1px 2px white,-1px 1px 2px white,1px 1px 2px white; }
+    .station-popup-title { display:block; margin-bottom:3px; }
+    .station-popup-status { display:block; margin:4px 0; color:#52677b; }
+    .station-popup-upload { margin-top:5px; padding:6px 9px; border:0; border-radius:5px;
+      background:#1769aa; color:white; cursor:pointer; }
     .basemap-notice { background:rgba(255,255,255,.95); padding:7px 10px;
       border:1px solid #d6a5a5; border-radius:6px; color:#8d2828;
       font:12px Segoe UI,Arial,sans-serif; box-shadow:0 2px 8px #0002; }
     #basemapStatus { position:absolute; z-index:600; top:12px; left:50%;
       transform:translateX(-50%); }
+    #regionStatus { position:absolute; z-index:600; top:12px; left:12px; }
+    #riverStatus { position:absolute; z-index:600; top:50px; left:12px; }
     #mapStatus { position:absolute; z-index:600; left:50%; top:50%; transform:translate(-50%,-50%);
       max-width:390px; padding:14px 18px; border:1px solid #b9c9d3; border-radius:9px;
       background:#fffffff5; color:#30495a; box-shadow:0 3px 14px #18324a2b;
@@ -32,9 +45,17 @@
   <div id="basemapStatus" class="basemap-notice" role="status" hidden>
     Подложка OpenStreetMap недоступна. Проверьте подключение к интернету.
   </div>
+  <div id="regionStatus" class="basemap-notice" role="status" hidden>
+    Не удалось загрузить локальный слой границ субъектов.
+  </div>
+  <div id="riverStatus" class="basemap-notice" role="status" hidden>
+    Не удалось загрузить локальную сеть рек.
+  </div>
   <script>
     const mapStatus = document.getElementById("mapStatus");
     const basemapStatus = document.getElementById("basemapStatus");
+    const regionStatus = document.getElementById("regionStatus");
+    const riverStatus = document.getElementById("riverStatus");
     if (!window.L || window.hydroLeafletFailed) {
       mapStatus.textContent = "Не загрузилась библиотека карты. Проверьте папку static/vendor рядом с приложением.";
       mapStatus.classList.add("error");
@@ -63,6 +84,87 @@
       basemapStatus.hidden = !basemapRequestFailed;
     });
     basemap.addTo(map);
+    L.control.scale({metric:true, imperial:false, position:"bottomleft"}).addTo(map);
+    const markerLegend = L.control({position:"bottomright"});
+    markerLegend.onAdd = function() {
+      const legend = L.DomUtil.create("div", "leaflet-control-layers");
+      legend.style.background = "rgba(255,255,255,.94)";
+      legend.style.padding = "8px 10px";
+      legend.style.lineHeight = "1.7";
+      legend.innerHTML =
+        '<span style="color:#c0392b">●</span> Гидроузел / ГЭС<br>' +
+        '<span style="color:#087f6c">●</span> Гидропост';
+      return legend;
+    };
+    markerLegend.addTo(map);
+    const regionsPane = map.createPane("regionsPane");
+    regionsPane.style.zIndex = 350;
+    const riversPane = map.createPane("riversPane");
+    riversPane.style.zIndex = 360;
+    fetch("/resources/regions.geojson")
+      .then(response => {
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        return response.json();
+      })
+      .then(data => {
+        const regionsLayer = L.geoJSON(data, {
+          pane:"regionsPane",
+          bubblingMouseEvents:true,
+          style:feature => {
+            const label = feature.properties.shapeISO || feature.properties.shapeName;
+            let hash = 0;
+            for (const character of label) {
+              hash = (hash * 31 + character.charCodeAt(0)) | 0;
+            }
+            const color = "hsl(" + (Math.abs(hash) % 360) + " 58% 55%)";
+            return {color, weight:1.2, fillColor:color, fillOpacity:.16};
+          },
+          onEachFeature:(feature, layer) => {
+            const label = document.createElement("span");
+            label.textContent = feature.properties.name_ru || feature.properties.shapeName;
+            layer.bindTooltip(label);
+          }
+        });
+        L.control.layers(null, {"Границы субъектов РФ":regionsLayer}).addTo(map);
+      })
+      .catch(error => {
+        console.error("Не удалось загрузить границы субъектов РФ", error);
+        regionStatus.hidden = false;
+      });
+    fetch("/resources/network_edges.geojson")
+      .then(response => {
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        return response.json();
+      })
+      .then(data => {
+        const riverGroups = new Map();
+        const riverNames = [...new Set(data.features.map(feature => feature.properties.river))]
+          .filter(Boolean).sort((a, b) => a.localeCompare(b, "ru"));
+        riverNames.forEach(name => riverGroups.set(name, L.layerGroup()));
+        data.features.forEach(feature => {
+          const name = feature.properties.river;
+          const group = riverGroups.get(name);
+          if (!group) return;
+          let hash = 0;
+          for (const character of name) hash = (hash * 31 + character.charCodeAt(0)) | 0;
+          const color = name === "Волга"
+            ? "#1769aa"
+            : "hsl(" + (Math.abs(hash) % 360) + " 68% 42%)";
+          L.geoJSON(feature, {
+            pane:"riversPane",
+            style:{color, weight:name === "Волга" ? 4 : 2.5, opacity:.9},
+            onEachFeature:(river, layer) => layer.bindTooltip(river.properties.river)
+          }).addTo(group);
+          if (name === "Волга") group.addTo(map);
+        });
+        const overlays = {};
+        riverGroups.forEach((group, name) => { overlays[name] = group; });
+        L.control.layers(null, overlays, {collapsed:true, position:"topright"}).addTo(map);
+      })
+      .catch(error => {
+        console.error("Не удалось загрузить русловую сеть", error);
+        riverStatus.hidden = false;
+      });
     const bounds = L.latLngBounds([]);
     if (pickMode) {
       document.getElementById("pickStatus").hidden = false;
@@ -90,23 +192,50 @@
     stations.forEach(function(station) {
       const selected = station.station_id === selectedStation;
       const kind = station.object_type === "hub" ? "Гидроузел" : "Гидропост";
+      const markerColor = station.object_type === "hub" ? "#c0392b" : "#087f6c";
       const marker = L.circleMarker([station.lat,station.lon], {
-        radius:selected ? 9 : 6,
-        color:selected ? "#e67e22" : "#1976d2",
-        fillColor:selected ? "#e67e22" : "#1976d2",
+        radius:selected ? 9 : 7,
+        color:selected ? "#e67e22" : markerColor,
+        fillColor:markerColor,
         fillOpacity:.9,
         weight:2
       }).addTo(map);
       marker.bindTooltip(station.display_name, {
-        permanent:selected,
+        permanent:true,
         direction:"top",
-        offset:[0,-5]
+        offset:[0,-7],
+        className:"station-label"
       });
       const popup = document.createElement("div");
       const title = document.createElement("strong");
+      title.className = "station-popup-title";
       title.textContent = station.display_name;
-      popup.append(title,document.createElement("br"));
-      popup.append(document.createTextNode(kind + " · " + station.river));
+      popup.append(title);
+      const details = document.createElement("span");
+      details.textContent = kind + " · " + (station.river || "Река не указана");
+      popup.append(details);
+      const knownParameters = {
+        discharge:"Расход",
+        level_upper:"Верхний бьеф",
+        level_lower:"Нижний бьеф",
+        level:"Уровень воды",
+        level_upper_relative:"Относительный уровень верхнего бьефа",
+        level_lower_relative:"Относительный уровень нижнего бьефа",
+        level_relative:"Относительный уровень воды"
+      };
+      const loaded = station.parameters.map(code => knownParameters[code] || code);
+      const expected = station.object_type === "hub"
+        ? ["discharge","level_upper","level_lower"]
+        : ["level"];
+      const missing = expected.filter(code => !station.parameters.includes(code))
+        .map(code => knownParameters[code]);
+      const status = document.createElement("small");
+      status.className = "station-popup-status";
+      status.textContent = loaded.length
+        ? "Загружено: " + loaded.join(", ") +
+          (missing.length ? " · Не загружено: " + missing.join(", ") : "")
+        : "Не загружено: " + expected.map(code => knownParameters[code]).join(", ");
+      popup.append(document.createElement("br"),status);
       if (station.source_istok) {
         popup.append(document.createElement("br"));
         popup.append(document.createTextNode("ИСТОК: " + station.source_istok));
@@ -114,6 +243,21 @@
       if (station.tp) {
         popup.append(document.createElement("br"));
         popup.append(document.createTextNode("ТП: " + station.tp));
+      }
+      if (canEdit) {
+        popup.append(document.createElement("br"));
+        const upload = document.createElement("button");
+        upload.type = "button";
+        upload.className = "station-popup-upload";
+        upload.textContent = "Дозагрузить данные";
+        upload.addEventListener("click", event => {
+          event.stopPropagation();
+          window.parent.postMessage({
+            type:"hydroStationImport",
+            stationId:station.station_id
+          },"*");
+        });
+        popup.append(upload);
       }
       marker.bindPopup(popup);
       marker.on("click",function() {
@@ -145,6 +289,7 @@
 
     L.control.attribution({prefix:false})
       .addAttribution("&copy; OpenStreetMap contributors")
+      .addAttribution('<a href="https://www.geoboundaries.org/">geoBoundaries</a> (<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>); <a href="https://openadmindata.org/">Open Admin Data</a> (<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>)')
       .addTo(map);
   </script>
 </body>

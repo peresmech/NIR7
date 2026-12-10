@@ -32,6 +32,9 @@
     aside button { background:var(--accent); color:white; border:0; cursor:pointer; }
     .station { padding:9px; border-radius:8px; cursor:pointer; }
     .station:hover,.station.active { background:#eaf2f9; }
+    .station-name { display:block; font-size:14px; }
+    .station-status { display:block; margin-top:3px; color:#63788d; font-size:11px; }
+    .station-status.loaded { color:#18794e; }
     .station-group { margin:10px 0 6px; }
     .station-group h4 { margin:12px 0 5px; color:#4d6680; font-size:12px;
       text-transform:uppercase; letter-spacing:.25px; }
@@ -179,6 +182,9 @@
   </style>
 </head>
 <body>
+  <datalist id="riverSuggestions">
+    {% for river in rivers %}<option value="{{ river }}">{% endfor %}
+  </datalist>
   <header>
     <div class="brand">
       <img src="/static/hydrogis.svg" alt="">
@@ -263,8 +269,8 @@
       <label>Поиск объекта</label>
       <input id="search" placeholder="Название">
       <h3>Объекты</h3>
-      <small>Список сгруппирован по областям и регионам.
-        {% if is_admin %}Нажмите объект правой кнопкой и выберите редактирование, чтобы указать регион и координаты.{% else %}Регион и координаты изменяет администратор.{% endif %}</small>
+      <small>Список сгруппирован по рекам. Статус показывает, загружены ли наблюдения.
+        {% if is_admin %}Нажмите объект правой кнопкой для редактирования карточки.{% else %}Карточку объекта изменяет администратор.{% endif %}</small>
       <div id="stations">
         {% for group_name, group_stations in station_groups.items() %}
         <section class="station-group">
@@ -272,6 +278,7 @@
           {% for s in group_stations %}
           <div class="station" data-id="{{ s.station_id }}" data-river="{{ s.river or '' }}"
                data-name="{{ s.display_name }}" data-type="{{ s.object_type }}"
+               data-parameters="{{ station_measurements.get(s.station_id, {}).keys()|join(',') }}"
                data-section="{{ s.river_section }}"
                data-region="{{ s.region }}" data-lat="{{ s.lat if s.lat is not none else '' }}"
                data-lon="{{ s.lon if s.lon is not none else '' }}"
@@ -279,7 +286,11 @@
                data-downstream="{{ s.downstream_station_id }}" data-tp="{{ s.tp }}"
                data-source-name="{{ s.source_name }}" data-source-type="{{ s.source_type }}"
                data-source-note="{{ s.source_note }}">
-            {{ s.display_name }}
+            <span class="station-name">{{ s.display_name }}</span>
+            {% set loaded_count = station_data_status.get(s.station_id, 0) %}
+            <small class="station-status {{ 'loaded' if loaded_count else '' }}">
+              {% if loaded_count %}Загружено показателей: {{ loaded_count }}{% else %}Данные не загружены{% endif %}
+            </small>
           </div>
           {% endfor %}
         </section>
@@ -346,7 +357,7 @@
       <label>Код объекта<input name="station_id" id="editStationId" required readonly></label>
       <label>Название<input name="display_name" id="editDisplayName" required></label>
       <div class="editor-grid">
-        <label>Река<input name="river" id="editRiver"></label>
+        <label>Река<input name="river" id="editRiver" list="riverSuggestions" required></label>
         <label>Участок реки<input name="river_section" id="editRiverSection"></label>
         <label>Область / регион
           <select name="region" id="editRegion">
@@ -360,7 +371,7 @@
       <button id="editPickLocation" type="button">Указать место кликом на карте</button>
       <p id="pickedCoordinates" class="editor-note">Выбор места покажет широту и долготу в полях выше.</p>
       <label>Тип объекта
-        <select name="object_type" id="editObjectType">
+        <select name="object_type" id="editObjectType" required>
           <option value="hub">Гидроузел</option><option value="post">Гидропост</option>
         </select>
       </label>
@@ -398,6 +409,7 @@
       ["level_lower_relative", "Относительный уровень нижнего бьефа"],
       ["level_relative", "Относительный уровень"]
     ];
+    const stationMeasurements = {{ station_measurements|tojson }};
     function dateAt(offset) {
       return new Date(dateMin.getTime() + Number(offset) * dayMilliseconds)
         .toISOString().slice(0, 10);
@@ -483,7 +495,24 @@
       const content = document.getElementById("drawerContent");
       content.innerHTML = "";
       if (!selected) return;
-      thumbParameters.forEach(function(item) {
+      const available = stationMeasurements[selected] || {};
+      const station = Array.from(stations).find(el => el.dataset.id === selected);
+      const compatible = station && station.dataset.type === "post"
+        ? new Set(["level", "level_relative"])
+        : new Set([
+            "discharge", "level_upper", "level_lower",
+            "level_upper_relative", "level_lower_relative"
+          ]);
+      const visibleParameters = thumbParameters.filter(
+        item => available[item[0]] && compatible.has(item[0])
+      );
+      if (!visibleParameters.length) {
+        const empty = document.createElement("p");
+        empty.textContent = "Для объекта ещё не загружены ряды наблюдений.";
+        content.appendChild(empty);
+        return;
+      }
+      visibleParameters.forEach(function(item) {
         const params = chartParams(item[0]);
         const url = "/plot?" + params.toString();
         const card = document.createElement("div");
@@ -742,6 +771,15 @@
         if (station) openStationEditor(station);
         return;
       }
+      if (event.data.type === "hydroStationImport") {
+        const station = Array.from(stations).find(
+          el => el.dataset.id === event.data.stationId
+        );
+        if (station) {
+          window.location.href = "/admin?station=" + encodeURIComponent(station.dataset.id);
+        }
+        return;
+      }
       if (event.data.type === "hydroLocationSelected" && locationPickTarget === "station") {
         locationPickTarget = null;
         const station = Array.from(stations).find(
@@ -765,7 +803,9 @@
     });
     document.getElementById("summaryButton").addEventListener("click", function() {
       if (!selected) { alert("Выберите объект из списка или на карте"); return; }
-      const params = chartParams("discharge");
+      const station = Array.from(stations).find(el => el.dataset.id === selected);
+      const parameter = station && station.dataset.type === "post" ? "level" : "discharge";
+      const params = chartParams(parameter);
       openChart("Сводные показатели", "/summary?" + params.toString());
     });
     document.addEventListener("keydown", function(event) {

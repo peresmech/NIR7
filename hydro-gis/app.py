@@ -1,6 +1,8 @@
+import gzip
 import hashlib
 import hmac
 import io
+import json
 import logging
 import math
 import os
@@ -28,7 +30,7 @@ from flask import (
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.dates import DateFormatter, MonthLocator, YearLocator
+from matplotlib.dates import AutoDateLocator, DateFormatter, MonthLocator, YearLocator
 
 
 REGIONS = tuple(
@@ -146,14 +148,34 @@ def canonical_region(value):
 if getattr(sys, "frozen", False):
     APP_DIR = Path(sys.executable).resolve().parent
     PROJECT_DIR = Path(sys._MEIPASS)
+    if os.name == "nt":
+        data_root = Path(
+            os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local"
+        )
+    elif sys.platform == "darwin":
+        data_root = Path.home() / "Library" / "Application Support"
+    else:
+        data_root = Path(
+            os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share"
+        )
+    DATA_DIR = data_root / "HydroGIS"
+    legacy_data_dir = APP_DIR / "data"
+    if legacy_data_dir.is_dir() and not DATA_DIR.exists():
+        DATA_DIR.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(legacy_data_dir, DATA_DIR)
 else:
     APP_DIR = Path(__file__).resolve().parent
     PROJECT_DIR = APP_DIR
-
-DATA_DIR = APP_DIR / "data"
+    DATA_DIR = APP_DIR / "data"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 RESOURCES_DIR = (PROJECT_DIR / "resources") if getattr(sys, "frozen", False) else (APP_DIR / "resources")
 RESOURCES_DIR.mkdir(parents=True, exist_ok=True)
+with (RESOURCES_DIR / "network_edges.geojson").open(encoding="utf-8") as river_file:
+    RIVER_NAMES = tuple(sorted({
+        feature["properties"]["river"]
+        for feature in json.load(river_file)["features"]
+        if feature.get("properties", {}).get("river")
+    }, key=str.casefold))
 DB_PATH = DATA_DIR / "hydro.db"
 UPLOAD_DIR = DATA_DIR / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -178,7 +200,20 @@ app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
 @app.context_processor
 def inject_regions():
-    return {"regions": REGIONS}
+    return {"regions": REGIONS, "rivers": RIVER_NAMES}
+
+
+def canonical_river(value):
+    cleaned = " ".join((value or "").split())
+    key = " ".join(cleaned.casefold().replace("ё", "е").split())
+    return next(
+        (
+            river
+            for river in RIVER_NAMES
+            if " ".join(river.casefold().replace("ё", "е").split()) == key
+        ),
+        cleaned or None,
+    )
 
 
 def connect_db():
@@ -280,15 +315,15 @@ def password_verify(password, encoded):
 
 def init_database():
     seed = RESOURCES_DIR / "hydro.db"
-    if not seed.exists():
+    if not seed.is_file() or seed.stat().st_size == 0:
         seed = PROJECT_DIR.parent / "first" / "data" / "hydro.db"
 
-    if not DB_PATH.exists():
-        if seed.exists():
+    if not DB_PATH.exists() or DB_PATH.stat().st_size == 0:
+        if seed.is_file() and seed.stat().st_size > 0:
             shutil.copy2(seed, DB_PATH)
         else:
             raise RuntimeError(
-                "Не найдена исходная база first/data/hydro.db. "
+                "Не найдена непустая исходная база resources/hydro.db. "
                 "Поместите файл рядом с программой."
             )
 
@@ -394,13 +429,16 @@ def init_database():
         for row in stations.itertuples(index=False):
             station_id = getattr(row, "db_station")
             display_name = getattr(row, "name")
+            source_istok = getattr(row, "source_istok", None)
+            if source_istok is not None and pd.isna(source_istok):
+                source_istok = None
             con.execute(
                 """
                 INSERT INTO stations(
                     station_id,display_name,river,lat,lon,db_station,
-                    object_type,river_section,region,sort_order
+                    object_type,river_section,region,sort_order,source_istok
                 )
-                VALUES(?,?,?,?,?,?,?,?,?,?)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(station_id) DO UPDATE SET
                     display_name=excluded.display_name,
                     river=excluded.river,
@@ -410,7 +448,8 @@ def init_database():
                     object_type=excluded.object_type,
                     river_section=excluded.river_section,
                     region=excluded.region,
-                    sort_order=excluded.sort_order
+                    sort_order=excluded.sort_order,
+                    source_istok=COALESCE(excluded.source_istok,stations.source_istok)
                 """,
                 (
                     station_id,
@@ -423,6 +462,7 @@ def init_database():
                     getattr(row, "river_section"),
                     getattr(row, "region", ""),
                     int(getattr(row, "sort_order")),
+                    source_istok,
                 ),
             )
 
@@ -432,6 +472,13 @@ def init_database():
             con.execute(
                 "UPDATE stations SET region=? WHERE station_id=?",
                 (normalized_region, row["station_id"]),
+            )
+    for row in con.execute("SELECT DISTINCT river FROM stations WHERE river IS NOT NULL"):
+        normalized_river = canonical_river(row["river"])
+        if normalized_river != row["river"]:
+            con.execute(
+                "UPDATE stations SET river=? WHERE river=?",
+                (normalized_river, row["river"]),
             )
 
     con.execute(
@@ -577,9 +624,27 @@ def index():
                COALESCE(tp,'') AS tp,
                COALESCE(sort_order,0) AS sort_order
         FROM stations
-        ORDER BY region, display_name
+        ORDER BY river, sort_order, display_name
         """
     ).fetchall()
+    measurement_rows = con.execute(
+        """
+        SELECT station,parameter,COUNT(*) AS row_count
+        FROM observations
+        WHERE series_type='observed'
+        GROUP BY station,parameter
+        """
+    ).fetchall()
+    station_measurements = {}
+    for row in measurement_rows:
+        station_measurements.setdefault(row["station"], {})[row["parameter"]] = row["row_count"]
+    station_data_rows = con.execute(
+        "SELECT station,COUNT(DISTINCT parameter) AS parameter_count "
+        "FROM observations GROUP BY station"
+    ).fetchall()
+    station_data_status = {
+        row["station"]: row["parameter_count"] for row in station_data_rows
+    }
     comparison_defaults = [
         row["station"]
         for row in con.execute(
@@ -606,12 +671,14 @@ def index():
     )
     station_groups = {}
     for station in stations:
-        group_name = station["region"] or "Область не указана"
+        group_name = station["river"] or "Река не указана"
         station_groups.setdefault(group_name, []).append(station)
     return render_template(
         "index.html",
         stations=stations,
         all_stations=stations,
+        station_measurements=station_measurements,
+        station_data_status=station_data_status,
         comparison_defaults=comparison_defaults,
         station_groups=station_groups,
         username=current_user(),
@@ -637,7 +704,17 @@ def map_page():
         FROM stations
         """
     ).fetchall()
+    measurement_rows = con.execute(
+        """
+        SELECT station,parameter
+        FROM observations
+        GROUP BY station,parameter
+        """
+    ).fetchall()
     con.close()
+    station_measurements = {}
+    for row in measurement_rows:
+        station_measurements.setdefault(row["station"], []).append(row["parameter"])
 
     visible_rows = [
         {
@@ -649,6 +726,7 @@ def map_page():
             "object_type": row["object_type"],
             "source_istok": row["source_istok"] or "",
             "tp": row["tp"] or "",
+            "parameters": station_measurements.get(row["station_id"], []),
         }
         for row in rows
         if row["lat"] is not None and row["lon"] is not None
@@ -668,6 +746,41 @@ def map_page():
         pick_mode=pick_mode,
         can_edit=is_admin(),
     )
+
+
+@app.route("/resources/regions.geojson")
+@login_required
+def region_boundaries():
+    return send_file(
+        RESOURCES_DIR / "regions.geojson",
+        mimetype="application/geo+json",
+        conditional=True,
+    )
+
+
+@app.route("/resources/network_edges.geojson")
+@login_required
+def river_network():
+    return send_file(
+        RESOURCES_DIR / "network_edges.geojson",
+        mimetype="application/geo+json",
+        conditional=True,
+    )
+
+
+def configure_date_axis(ax, observed_dates, date_from="", date_to=""):
+    start = datetime.strptime(date_from, "%Y-%m-%d") if date_from else observed_dates.min()
+    end = datetime.strptime(date_to, "%Y-%m-%d") if date_to else observed_dates.max()
+    span = max((end - start).days, 1)
+    if span <= 365:
+        ax.xaxis.set_major_locator(AutoDateLocator(minticks=3, maxticks=8))
+        ax.xaxis.set_major_formatter(DateFormatter("%d.%m.%Y"))
+    elif span <= 365 * 3:
+        ax.xaxis.set_major_locator(MonthLocator(interval=3))
+        ax.xaxis.set_major_formatter(DateFormatter("%m.%Y"))
+    else:
+        ax.xaxis.set_major_locator(YearLocator())
+        ax.xaxis.set_major_formatter(DateFormatter("%Y"))
 
 
 @app.route("/plot")
@@ -732,15 +845,7 @@ def plot():
                 label="Подозрительные наблюдения",
                 zorder=3,
             )
-        span = max((df["date"].max() - df["date"].min()).days, 1)
-        if span <= 120:
-            ax.xaxis.set_major_formatter(DateFormatter("%d.%m"))
-        elif span <= 365 * 3:
-            ax.xaxis.set_major_locator(MonthLocator(interval=3))
-            ax.xaxis.set_major_formatter(DateFormatter("%m.%Y"))
-        else:
-            ax.xaxis.set_major_locator(YearLocator())
-            ax.xaxis.set_major_formatter(DateFormatter("%Y"))
+        configure_date_axis(ax, df["date"], date_from, date_to)
         ax.tick_params(axis="x", rotation=30, labelsize=7 if compact else 10)
     else:
         ax.text(0.5, 0.5, "Нет данных за выбранный период", ha="center", va="center")
@@ -995,7 +1100,7 @@ def compare():
         for _, group in frame.groupby("station"):
             name = group["display_name"].iloc[0]
             ax.plot(group["date"], group["value"], linewidth=1.25, label=name)
-        ax.xaxis.set_major_formatter(DateFormatter("%Y"))
+        configure_date_axis(ax, frame["date"], date_from, date_to)
         ax.tick_params(axis="x", rotation=30)
         ax.set_xlabel("Дата")
         title = "прогнозных рядов" if series_type == "forecast" else "наблюдений"
@@ -1031,6 +1136,261 @@ def create_backup():
     source.close()
     audit("Резервная копия", backup_path.name)
     return redirect(url_for("admin"))
+
+
+@app.route("/admin/data-export")
+@login_required
+def export_data_bundle():
+    if not is_admin():
+        return "Доступ запрещён", 403
+    con = connect_db()
+    bundle = {
+        "format": "hydrogis-data",
+        "version": 1,
+        "exported_at": datetime.now().isoformat(timespec="seconds"),
+        "stations": [
+            dict(row)
+            for row in con.execute(
+                """
+                SELECT station_id,display_name,river,lat,lon,db_station,
+                       object_type,river_section,region,source_stok,
+                       downstream_station_id,sort_order,source_name,
+                       source_type,source_note,source_istok,tp
+                FROM stations ORDER BY station_id
+                """
+            )
+        ],
+        "parameters": [
+            dict(row)
+            for row in con.execute(
+                "SELECT code,label,unit FROM parameters ORDER BY code"
+            )
+        ],
+        "observations": [
+            dict(row)
+            for row in con.execute(
+                """
+                SELECT station,parameter,date,value,series_type,quality_flag,quality_note
+                FROM observations ORDER BY station,parameter,date,series_type
+                """
+            )
+        ],
+    }
+    con.close()
+    serialized = json.dumps(
+        bundle, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+    ).encode("utf-8")
+    output = io.BytesIO(gzip.compress(serialized, mtime=0))
+    output.seek(0)
+    audit(
+        "Экспорт данных",
+        f"Объекты: {len(bundle['stations'])}, наблюдения: {len(bundle['observations'])}",
+    )
+    return send_file(
+        output,
+        mimetype="application/json",
+        as_attachment=True,
+        download_name="hydrogis-data.json.gz",
+    )
+
+
+@app.route("/admin/data-import", methods=["POST"])
+@login_required
+def import_data_bundle():
+    if not is_admin():
+        return "Доступ запрещён", 403
+    uploaded = request.files.get("bundle")
+    if uploaded is None or not uploaded.filename:
+        return "Выберите файл экспорта HydroGIS.", 400
+    try:
+        uploaded_data = uploaded.stream.read()
+        if uploaded_data[:2] == b"\x1f\x8b":
+            with gzip.GzipFile(fileobj=io.BytesIO(uploaded_data)) as compressed:
+                uploaded_data = compressed.read(100 * 1024 * 1024 + 1)
+            if len(uploaded_data) > 100 * 1024 * 1024:
+                return "Распакованный пакет превышает ограничение 100 МБ.", 413
+        bundle = json.loads(uploaded_data)
+    except (UnicodeDecodeError, json.JSONDecodeError, OSError, EOFError) as exc:
+        return f"Не удалось прочитать JSON-файл: {exc}", 400
+    if not isinstance(bundle, dict) or bundle.get("format") != "hydrogis-data":
+        return "Файл не является переносимым пакетом HydroGIS.", 400
+    if bundle.get("version") != 1:
+        return "Версия переносимого пакета не поддерживается.", 400
+
+    stations = bundle.get("stations")
+    parameters = bundle.get("parameters")
+    observations = bundle.get("observations")
+    if not all(isinstance(items, list) for items in (stations, parameters, observations)):
+        return "Пакет должен содержать списки объектов, показателей и наблюдений.", 400
+    if max(map(len, (stations, parameters, observations))) > 1_000_000:
+        return "Пакет содержит слишком много записей.", 400
+
+    station_fields = (
+        "station_id", "display_name", "river", "lat", "lon", "db_station",
+        "object_type", "river_section", "region", "source_stok",
+        "downstream_station_id", "sort_order", "source_name", "source_type",
+        "source_note", "source_istok", "tp",
+    )
+    normalized_stations = []
+    station_ids = set()
+    for station in stations:
+        if not isinstance(station, dict):
+            return "Некорректная запись объекта в пакете.", 400
+        station_id = station.get("station_id")
+        display_name = station.get("display_name")
+        object_type = station.get("object_type") or "hub"
+        if (
+            not isinstance(station_id, str) or not station_id.strip()
+            or station_id != station_id.strip()
+            or len(station_id) > 160
+            or not isinstance(display_name, str) or not display_name.strip()
+            or object_type not in ("hub", "post")
+            or station_id in station_ids
+        ):
+            return "В пакете найден объект с некорректным или повторяющимся кодом.", 400
+        station_ids.add(station_id)
+        row = {field: station.get(field) for field in station_fields}
+        row["station_id"] = station_id
+        row["display_name"] = display_name.strip()
+        row["object_type"] = object_type
+        string_fields = set(station_fields) - {
+            "lat", "lon", "sort_order"
+        }
+        for field in string_fields:
+            if row[field] is not None and not isinstance(row[field], str):
+                return f"Поле {field} объекта {station_id} должно быть текстом.", 400
+        if row["river"] is not None:
+            row["river"] = canonical_river(row["river"])
+        if row["sort_order"] is not None and (
+            isinstance(row["sort_order"], bool) or not isinstance(row["sort_order"], int)
+        ):
+            return f"Некорректный порядок сортировки объекта {station_id}.", 400
+        for coordinate in ("lat", "lon"):
+            value = row[coordinate]
+            if value is not None:
+                try:
+                    value = float(value)
+                except (TypeError, ValueError):
+                    return f"Некорректная координата {coordinate} у объекта {station_id}.", 400
+                limit = 90 if coordinate == "lat" else 180
+                if not math.isfinite(value) or not -limit <= value <= limit:
+                    return f"Координата {coordinate} вне допустимого диапазона.", 400
+                row[coordinate] = value
+        if (row["lat"] is None) != (row["lon"] is None):
+            return f"У объекта {station_id} должна быть указана пара координат.", 400
+        normalized_stations.append(row)
+
+    normalized_parameters = []
+    parameter_codes = set()
+    for parameter in parameters:
+        if not isinstance(parameter, dict):
+            return "Некорректная запись показателя в пакете.", 400
+        code, label, unit = (
+            parameter.get("code"), parameter.get("label"), parameter.get("unit")
+        )
+        if (
+            not isinstance(code, str) or not code.strip() or len(code) > 100
+            or code != code.strip()
+            or not isinstance(label, str) or not isinstance(unit, str)
+            or code in parameter_codes
+        ):
+            return "В пакете найден некорректный или повторяющийся показатель.", 400
+        parameter_codes.add(code)
+        normalized_parameters.append((code, label, unit))
+
+    normalized_observations = []
+    for observation in observations:
+        if not isinstance(observation, dict):
+            return "Некорректная запись наблюдения в пакете.", 400
+        station_id = observation.get("station")
+        parameter = observation.get("parameter")
+        date_text = observation.get("date")
+        series_type = observation.get("series_type")
+        quality_flag = observation.get("quality_flag") or "unreviewed"
+        if (
+            not isinstance(station_id, str) or station_id not in station_ids
+            or not isinstance(parameter, str) or parameter not in parameter_codes
+            or not isinstance(date_text, str)
+            or series_type not in ("observed", "forecast")
+            or quality_flag not in ("unreviewed", "checked", "suspect")
+        ):
+            return "Наблюдение ссылается на отсутствующий объект/показатель либо содержит неверный тип ряда.", 400
+        try:
+            datetime.fromisoformat(date_text.replace("Z", "+00:00"))
+            value = float(observation.get("value"))
+        except (TypeError, ValueError):
+            return "В пакете найдена некорректная дата или значение наблюдения.", 400
+        if not math.isfinite(value):
+            return "Значение наблюдения должно быть конечным числом.", 400
+        quality_note = observation.get("quality_note")
+        if quality_note is not None and not isinstance(quality_note, str):
+            return "Пояснение к качеству наблюдения должно быть текстом.", 400
+        normalized_observations.append(
+            (
+                station_id, parameter, date_text, value, series_type,
+                quality_flag, quality_note,
+            )
+        )
+
+    con = connect_db()
+    try:
+        with con:
+            con.executemany(
+                """
+                INSERT INTO stations(
+                    station_id,display_name,river,lat,lon,db_station,object_type,
+                    river_section,region,source_stok,downstream_station_id,sort_order,
+                    source_name,source_type,source_note,source_istok,tp
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(station_id) DO UPDATE SET
+                    display_name=excluded.display_name,river=excluded.river,
+                    lat=excluded.lat,lon=excluded.lon,db_station=excluded.db_station,
+                    object_type=excluded.object_type,river_section=excluded.river_section,
+                    region=excluded.region,source_stok=excluded.source_stok,
+                    downstream_station_id=excluded.downstream_station_id,
+                    sort_order=excluded.sort_order,source_name=excluded.source_name,
+                    source_type=excluded.source_type,source_note=excluded.source_note,
+                    source_istok=excluded.source_istok,tp=excluded.tp
+                """,
+                [tuple(row[field] for field in station_fields) for row in normalized_stations],
+            )
+            con.executemany(
+                """
+                INSERT INTO parameters(code,label,unit) VALUES(?,?,?)
+                ON CONFLICT(code) DO UPDATE SET label=excluded.label,unit=excluded.unit
+                """,
+                normalized_parameters,
+            )
+            con.executemany(
+                """
+                INSERT INTO observations(
+                    station,parameter,date,value,series_type,quality_flag,quality_note
+                ) VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(station,parameter,date,series_type) DO UPDATE SET
+                    value=excluded.value,quality_flag=excluded.quality_flag,
+                    quality_note=excluded.quality_note
+                """,
+                normalized_observations,
+            )
+    except sqlite3.Error as exc:
+        con.rollback()
+        app.logger.exception("HydroGIS bundle import failed")
+        return f"Не удалось импортировать пакет; изменения отменены: {exc}", 400
+    finally:
+        con.close()
+    audit(
+        "Импорт данных",
+        f"Объекты: {len(normalized_stations)}, наблюдения: {len(normalized_observations)}",
+    )
+    return redirect(
+        url_for(
+            "admin",
+            message=(
+                f"Пакет импортирован: объектов {len(normalized_stations)}, "
+                f"наблюдений {len(normalized_observations)}."
+            ),
+        )
+    )
 
 
 @app.route("/admin/backup/<filename>")
@@ -1102,7 +1462,7 @@ def admin():
     if not is_admin():
         return "Доступ запрещён", 403
 
-    message = None
+    message = request.args.get("message")
     error = None
     if request.method == "POST":
         files = [
@@ -1115,17 +1475,46 @@ def admin():
             error = "За один раз можно загрузить не более 100 файлов"
         else:
             shared_name = request.form.get("shared_station_name", "").strip()
+            shared_station_id = request.form.get("shared_station_id", "").strip()
             shared_region_text = request.form.get("shared_region", "").strip()
             shared_region = canonical_region(shared_region_text)
             shared_object_type = request.form.get("shared_object_type", "").strip()
+            shared_river = canonical_river(request.form.get("shared_river", ""))
             latitude_text = request.form.get("shared_lat", "").strip()
             longitude_text = request.form.get("shared_lon", "").strip()
-            if bool(latitude_text) != bool(longitude_text):
+            if not shared_river:
+                error = "Укажите реку для загружаемых данных."
+            elif shared_object_type not in ("hub", "post"):
+                error = "Выберите тип объекта: гидроузел или гидропост."
+            elif bool(latitude_text) != bool(longitude_text):
                 error = "Для координат укажите и широту, и долготу."
             elif shared_region_text and not shared_region:
                 error = "Выберите область или регион из справочника."
-            elif shared_object_type not in ("", "hub", "post"):
-                error = "Неизвестный тип объекта."
+            selected_station = None
+            if not error and shared_station_id:
+                con = connect_db()
+                selected_station = con.execute(
+                    """
+                    SELECT station_id,display_name,river,object_type,lat,lon,region
+                    FROM stations WHERE station_id=?
+                    """,
+                    (shared_station_id,),
+                ).fetchone()
+                con.close()
+                if selected_station is None:
+                    error = "Выбранный объект не найден."
+                else:
+                    shared_name = selected_station["display_name"]
+                    shared_river = selected_station["river"] or shared_river
+                    shared_object_type = selected_station["object_type"] or "hub"
+                    if not shared_river:
+                        error = "У выбранного объекта не указана река. Заполните её в карточке."
+                    if not latitude_text and selected_station["lat"] is not None:
+                        latitude_text = str(selected_station["lat"])
+                    if not longitude_text and selected_station["lon"] is not None:
+                        longitude_text = str(selected_station["lon"])
+                    if not shared_region_text:
+                        shared_region = selected_station["region"]
 
             coordinates = None
             if not error and latitude_text and longitude_text:
@@ -1141,11 +1530,9 @@ def admin():
 
             if not error:
                 first_name = Path(files[0].filename.replace("\\", "/")).name
-                first_station_name, first_object_type = station_from_filename(first_name)
+                first_station_name, _ = station_from_filename(first_name)
                 if coordinates and not shared_name:
                     shared_name = first_station_name
-                if shared_name and not shared_object_type:
-                    shared_object_type = first_object_type
                 con = connect_db()
                 cursor = con.execute(
                     "INSERT INTO import_batches(imported_at,username) VALUES(?,?)",
@@ -1170,6 +1557,8 @@ def admin():
                             object_type_override=shared_object_type or None,
                             coordinates_override=coordinates,
                             region_override=shared_region,
+                            river_override=shared_river,
+                            station_id_override=shared_station_id or None,
                         )
                         imported += 1
                     except (OSError, UnicodeError, csv.Error, ValueError, sqlite3.Error) as exc:
@@ -1180,10 +1569,16 @@ def admin():
 
     con = connect_db()
     stations = con.execute(
-        "SELECT station_id,display_name FROM stations ORDER BY display_name"
+        """
+        SELECT station_id,display_name,river,object_type,lat,lon,region
+        FROM stations ORDER BY display_name
+        """
     ).fetchall()
     all_stations = con.execute(
-        "SELECT station_id,display_name FROM stations ORDER BY display_name"
+        """
+        SELECT station_id,display_name,river,object_type,lat,lon,region
+        FROM stations ORDER BY display_name
+        """
     ).fetchall()
     imports = con.execute(
         """
@@ -1211,6 +1606,11 @@ def admin():
         message=message,
         error=error,
         username=current_user(),
+        selected_station_id=(
+            request.args.get("station", "")
+            if request.method == "GET"
+            else request.form.get("shared_station_id", "")
+        ),
     )
 
 
@@ -1222,7 +1622,7 @@ def create_station():
 
     station_id = request.form.get("station_id", "").strip()
     display_name = request.form.get("display_name", "").strip()
-    river = request.form.get("river", "").strip()
+    river = canonical_river(request.form.get("river", ""))
     region = request.form.get("region", "").strip()
     region = canonical_region(region)
     if request.form.get("region", "").strip() and not region:
@@ -1247,8 +1647,8 @@ def create_station():
     except ValueError:
         return "Укажите корректные широту и долготу", 400
 
-    if not station_id or not display_name:
-        return "Укажите идентификатор и название объекта", 400
+    if not station_id or not display_name or not river:
+        return "Укажите идентификатор, название и реку объекта", 400
     if downstream_station_id == station_id:
         return "Объект не может быть собственным следующим объектом.", 400
     if object_type not in ("hub", "post"):
@@ -1438,12 +1838,37 @@ def find_or_create_station(
     region=None,
     name_override=None,
     object_type_override=None,
+    river_override=None,
+    station_id_override=None,
 ):
     name, object_type = station_from_filename(filename)
     if name_override:
         name = name_override
     if object_type_override:
         object_type = object_type_override
+    river = canonical_river(river_override or "")
+    if not river:
+        raise ValueError("Для импорта обязательно укажите реку.")
+    if object_type not in ("hub", "post"):
+        raise ValueError("Для импорта обязательно выберите тип объекта.")
+    if station_id_override:
+        existing = con.execute(
+            "SELECT station_id FROM stations WHERE station_id=?",
+            (station_id_override,),
+        ).fetchone()
+        if existing is None:
+            raise ValueError("Выбранный объект не найден.")
+        latitude, longitude = coordinates or (None, None)
+        con.execute(
+            """
+            UPDATE stations
+            SET river=?,object_type=?,lat=COALESCE(?,lat),lon=COALESCE(?,lon),
+                region=COALESCE(?,NULLIF(region,''))
+            WHERE station_id=?
+            """,
+            (river, object_type, latitude, longitude, region, station_id_override),
+        )
+        return station_id_override
     key = station_key(name)
     stations = [
         station
@@ -1465,11 +1890,11 @@ def find_or_create_station(
         con.execute(
             """
             UPDATE stations
-            SET lat=COALESCE(?,lat), lon=COALESCE(?,lon),
+            SET river=?,object_type=?,lat=COALESCE(?,lat), lon=COALESCE(?,lon),
                 region=COALESCE(?,NULLIF(region,''))
             WHERE station_id=?
             """,
-            (latitude, longitude, region, match["station_id"]),
+            (river, object_type, latitude, longitude, region, match["station_id"]),
         )
         return match["station_id"]
 
@@ -1493,7 +1918,7 @@ def find_or_create_station(
         (
             station_id,
             name,
-            None,
+            river,
             coordinates[0] if coordinates else None,
             coordinates[1] if coordinates else None,
             station_id,
@@ -1577,6 +2002,28 @@ def detect_series(fieldnames, filename):
     return date_column, series
 
 
+def validate_series_for_object(series, object_type):
+    allowed = {
+        "hub": {
+            "discharge",
+            "level_upper",
+            "level_lower",
+            "level_upper_relative",
+            "level_lower_relative",
+        },
+        "post": {"level", "level_relative"},
+    }
+    if object_type not in allowed:
+        raise ValueError("Выберите тип объекта: гидроузел или гидропост.")
+    incompatible = sorted({parameter for _, parameter, _ in series if parameter not in allowed[object_type]})
+    if incompatible:
+        kind = "гидроузла" if object_type == "hub" else "гидропоста"
+        raise ValueError(
+            "CSV содержит показатели, не соответствующие типу "
+            f"{kind}: {', '.join(incompatible)}."
+        )
+
+
 def metadata_columns(fieldnames):
     columns = {normalize_words(name): name for name in fieldnames}
     latitude = next(
@@ -1653,12 +2100,17 @@ def import_observations(
     object_type_override=None,
     coordinates_override=None,
     region_override=None,
+    river_override=None,
+    station_id_override=None,
 ):
     fieldnames, rows = read_hydrology_csv(path)
     date_column, series = detect_series(fieldnames, filename)
     station_name, object_type = station_from_filename(filename)
     station_name = station_name_override or station_name
     object_type = object_type_override or object_type
+    if object_type_override not in ("hub", "post") or not (river_override or "").strip():
+        raise ValueError("Для импорта обязательно укажите реку и тип объекта.")
+    validate_series_for_object(series, object_type)
     columns = {normalize_words(name): name for name in fieldnames}
     latitude_column, longitude_column, region_column = metadata_columns(fieldnames)
     quality_column = next(
@@ -1727,6 +2179,8 @@ def import_observations(
                 region,
                 station_name_override,
                 object_type_override,
+                river_override,
+                station_id_override,
             )
             station_location = con.execute(
                 "SELECT lat,lon FROM stations WHERE station_id=?", (station_id,)
