@@ -33,6 +33,15 @@ import matplotlib.pyplot as plt
 from matplotlib.dates import AutoDateLocator, DateFormatter, MonthLocator, YearLocator
 
 
+PARAMETER_CATALOG = {
+    "discharge": ("Расход воды", "м³/с"),
+    "level_upper": ("Уровень верхнего бьефа", "м"),
+    "level_lower": ("Уровень нижнего бьефа", "м"),
+    "level": ("Уровень воды на гидропосту", "м"),
+}
+ALLOWED_PARAMETER_CODES = frozenset(PARAMETER_CATALOG)
+
+
 REGIONS = tuple(
     sorted(
         (
@@ -388,12 +397,13 @@ def init_database():
         if column not in observation_columns:
             con.execute(f"ALTER TABLE observations ADD COLUMN {column} {definition}")
     con.executemany(
-        "INSERT OR IGNORE INTO parameters(code,label,unit) VALUES(?,?,?)",
+        """
+        INSERT INTO parameters(code,label,unit) VALUES(?,?,?)
+        ON CONFLICT(code) DO UPDATE SET label=excluded.label,unit=excluded.unit
+        """,
         [
-            ("discharge", "Расход воды", "м³/с"),
-            ("level_upper", "Уровень верхнего бьефа", "м"),
-            ("level_lower", "Уровень нижнего бьефа", "м"),
-            ("level", "Уровень воды на гидропосту", "м"),
+            (code, label, unit)
+            for code, (label, unit) in PARAMETER_CATALOG.items()
         ],
     )
     stations_csv = RESOURCES_DIR / "stations.csv"
@@ -485,14 +495,6 @@ def init_database():
         "CREATE UNIQUE INDEX IF NOT EXISTS stations_station_id_unique "
         "ON stations(station_id)"
     )
-    con.executemany(
-        "INSERT OR IGNORE INTO parameters(code,label,unit) VALUES(?,?,?)",
-        [
-            ("level_relative", "Относительный уровень воды", "см"),
-            ("level_upper_relative", "Относительный уровень верхнего бьефа", "см"),
-            ("level_lower_relative", "Относительный уровень нижнего бьефа", "см"),
-        ],
-    )
     migrate_observations(con)
     con.executescript(
         """
@@ -534,6 +536,37 @@ def init_database():
             "INSERT INTO users(username,password_hash,role) VALUES(?,?,?)",
             ("guest", password_hash(secrets.token_hex(24)), "guest"),
         )
+
+    placeholders = ",".join("?" for _ in ALLOWED_PARAMETER_CODES)
+    allowed_codes = tuple(sorted(ALLOWED_PARAMETER_CODES))
+    unsupported_count = con.execute(
+        f"SELECT COUNT(*) FROM observations WHERE parameter NOT IN ({placeholders})",
+        allowed_codes,
+    ).fetchone()[0]
+    if unsupported_count:
+        backup_path = BACKUP_DIR / (
+            f"hydro_before_parameter_cleanup_{datetime.now():%Y%m%d_%H%M%S_%f}.db"
+        )
+        backup = sqlite3.connect(backup_path)
+        con.backup(backup)
+        backup.close()
+        app.logger.warning(
+            "Backed up the database before removing %s observations with unsupported parameters: %s",
+            unsupported_count,
+            backup_path,
+        )
+    con.execute(
+        f"DELETE FROM import_series WHERE parameter NOT IN ({placeholders})",
+        allowed_codes,
+    )
+    con.execute(
+        f"DELETE FROM observations WHERE parameter NOT IN ({placeholders})",
+        allowed_codes,
+    )
+    con.execute(
+        f"DELETE FROM parameters WHERE code NOT IN ({placeholders})",
+        allowed_codes,
+    )
     con.commit()
     con.close()
 
@@ -791,6 +824,8 @@ def plot():
     series_type = request.args.get("series_type", "observed")
     date_from = request.args.get("from", "")
     date_to = request.args.get("to", "")
+    if parameter not in ALLOWED_PARAMETER_CODES:
+        return "Неизвестный гидрологический параметр", 400
     if series_type not in ("observed", "forecast"):
         return "Неизвестный тип ряда", 400
 
@@ -891,7 +926,7 @@ def observation_filters(stations, parameter, date_from, date_to, series_type="ob
     if valid_ids != set(stations):
         con.close()
         raise ValueError("Список объектов содержит неизвестный идентификатор")
-    if not con.execute("SELECT 1 FROM parameters WHERE code=?", (parameter,)).fetchone():
+    if parameter not in ALLOWED_PARAMETER_CODES:
         con.close()
         raise ValueError("Неизвестный гидрологический параметр")
     if series_type not in ("observed", "forecast"):
@@ -908,6 +943,8 @@ def summary():
     series_type = request.args.get("series_type", "observed")
     date_from = request.args.get("from", "")
     date_to = request.args.get("to", "")
+    if parameter not in ALLOWED_PARAMETER_CODES:
+        return "Неизвестный гидрологический параметр", 400
     if series_type not in ("observed", "forecast"):
         return "Неизвестный тип ряда", 400
     con = connect_db()
@@ -1163,7 +1200,9 @@ def export_data_bundle():
         "parameters": [
             dict(row)
             for row in con.execute(
-                "SELECT code,label,unit FROM parameters ORDER BY code"
+                "SELECT code,label,unit FROM parameters WHERE code IN "
+                f"({','.join('?' for _ in ALLOWED_PARAMETER_CODES)}) ORDER BY code",
+                tuple(sorted(ALLOWED_PARAMETER_CODES)),
             )
         ],
         "observations": [
@@ -1292,6 +1331,7 @@ def import_data_bundle():
             not isinstance(code, str) or not code.strip() or len(code) > 100
             or code != code.strip()
             or not isinstance(label, str) or not isinstance(unit, str)
+            or code not in ALLOWED_PARAMETER_CODES
             or code in parameter_codes
         ):
             return "В пакете найден некорректный или повторяющийся показатель.", 400
@@ -1309,7 +1349,9 @@ def import_data_bundle():
         quality_flag = observation.get("quality_flag") or "unreviewed"
         if (
             not isinstance(station_id, str) or station_id not in station_ids
-            or not isinstance(parameter, str) or parameter not in parameter_codes
+            or not isinstance(parameter, str)
+            or parameter not in ALLOWED_PARAMETER_CODES
+            or parameter not in parameter_codes
             or not isinstance(date_text, str)
             or series_type not in ("observed", "forecast")
             or quality_flag not in ("unreviewed", "checked", "suspect")
@@ -1420,7 +1462,7 @@ def update_quality():
     note = request.form.get("quality_note", "").strip()
     if quality_flag not in ("unreviewed", "checked", "suspect"):
         return "Некорректная пометка качества", 400
-    if not station_id or not parameter or not date_from or not date_to:
+    if not station_id or parameter not in ALLOWED_PARAMETER_CODES or not date_from or not date_to:
         return "Заполните объект, параметр и диапазон дат", 400
     con = connect_db()
     cursor = con.execute(
@@ -1693,10 +1735,19 @@ def create_station():
         ).fetchone()
         next_id = next_station["downstream_station_id"] if next_station else None
     previous = con.execute(
-        "SELECT downstream_station_id,river,source_stok FROM stations WHERE station_id=?",
+        "SELECT downstream_station_id,river,source_stok,sort_order "
+        "FROM stations WHERE station_id=?",
         (station_id,),
     ).fetchone()
     previous_downstream = previous["downstream_station_id"] if previous else None
+    sort_order = (
+        previous["sort_order"]
+        if previous and previous["river"] == river
+        else con.execute(
+            "SELECT COALESCE(MAX(sort_order),0)+10 FROM stations WHERE river=?",
+            (river,),
+        ).fetchone()[0]
+    )
     with con:
         con.execute(
             """
@@ -1722,11 +1773,12 @@ def create_station():
                 source_istok=excluded.source_istok,
                 source_stok=excluded.source_stok,
                 downstream_station_id=excluded.downstream_station_id,
-                tp=excluded.tp
+                tp=excluded.tp,
+                sort_order=excluded.sort_order
             """,
             (
                 station_id, display_name, river, lat_value, lon_value, station_id,
-                object_type, river_section, region, 0,
+                object_type, river_section, region, sort_order,
                 source_name, source_type, source_note, source_istok, source_stok,
                 downstream_station_id or None, tp,
             ),
@@ -1853,27 +1905,36 @@ def find_or_create_station(
         raise ValueError("Для импорта обязательно выберите тип объекта.")
     if station_id_override:
         existing = con.execute(
-            "SELECT station_id FROM stations WHERE station_id=?",
+            "SELECT station_id,river,sort_order FROM stations WHERE station_id=?",
             (station_id_override,),
         ).fetchone()
         if existing is None:
             raise ValueError("Выбранный объект не найден.")
         latitude, longitude = coordinates or (None, None)
+        sort_order = existing["sort_order"]
+        if existing["river"] != river:
+            sort_order = con.execute(
+                "SELECT COALESCE(MAX(sort_order),0)+10 FROM stations WHERE river=?",
+                (river,),
+            ).fetchone()[0]
         con.execute(
             """
             UPDATE stations
             SET river=?,object_type=?,lat=COALESCE(?,lat),lon=COALESCE(?,lon),
-                region=COALESCE(?,NULLIF(region,''))
+                region=COALESCE(?,NULLIF(region,'')),sort_order=?
             WHERE station_id=?
             """,
-            (river, object_type, latitude, longitude, region, station_id_override),
+            (
+                river, object_type, latitude, longitude, region, sort_order,
+                station_id_override,
+            ),
         )
         return station_id_override
     key = station_key(name)
     stations = [
         station
         for station in con.execute(
-            "SELECT station_id,display_name,object_type FROM stations"
+            "SELECT station_id,display_name,object_type,river,sort_order FROM stations"
         )
         if station_key(station["display_name"]) == key
     ]
@@ -1887,14 +1948,23 @@ def find_or_create_station(
     )
     if match:
         latitude, longitude = coordinates or (None, None)
+        sort_order = match["sort_order"]
+        if match["river"] != river:
+            sort_order = con.execute(
+                "SELECT COALESCE(MAX(sort_order),0)+10 FROM stations WHERE river=?",
+                (river,),
+            ).fetchone()[0]
         con.execute(
             """
             UPDATE stations
             SET river=?,object_type=?,lat=COALESCE(?,lat), lon=COALESCE(?,lon),
-                region=COALESCE(?,NULLIF(region,''))
+                region=COALESCE(?,NULLIF(region,'')),sort_order=?
             WHERE station_id=?
             """,
-            (river, object_type, latitude, longitude, region, match["station_id"]),
+            (
+                river, object_type, latitude, longitude, region, sort_order,
+                match["station_id"],
+            ),
         )
         return match["station_id"]
 
@@ -1906,14 +1976,18 @@ def find_or_create_station(
     ).fetchone():
         station_id = f"{base_id}_{suffix}"
         suffix += 1
+    sort_order = con.execute(
+        "SELECT COALESCE(MAX(sort_order),0)+10 FROM stations WHERE river=?",
+        (river,),
+    ).fetchone()[0]
     con.execute(
         """
         INSERT INTO stations(
             station_id,display_name,river,lat,lon,db_station,object_type,
-            river_section,region,source_name,source_type,source_note
+            river_section,region,source_name,source_type,source_note,sort_order
         )
         VALUES(?,?,?,?,?,?,?,'',?,'CSV','CSV',
-               'Географические метаданные не указаны в загруженном файле')
+               'Географические метаданные не указаны в загруженном файле',?)
         """,
         (
             station_id,
@@ -1924,6 +1998,7 @@ def find_or_create_station(
             station_id,
             object_type,
             region,
+            sort_order,
         ),
     )
     return station_id
@@ -1951,7 +2026,7 @@ def read_hydrology_csv(path):
     return reader.fieldnames, list(reader)
 
 
-def detect_series(fieldnames, filename):
+def detect_series(fieldnames, filename, object_type):
     columns = {normalize_words(name): name for name in fieldnames}
     date_column = next(
         (columns[key] for key in ("dates", "date", "дата") if key in columns),
@@ -1965,6 +2040,8 @@ def detect_series(fieldnames, filename):
         level_parameter = "discharge"
     elif "value" in columns and ("расход" in title or "discharge" in title):
         level_parameter = "discharge"
+    elif object_type == "post":
+        level_parameter = "level"
     elif "верхнего бьефа" in title:
         level_parameter = "level_upper"
     elif "нижнего бьефа" in title:
@@ -1972,11 +2049,6 @@ def detect_series(fieldnames, filename):
     else:
         level_parameter = "level"
 
-    relative_parameter = {
-        "level": "level_relative",
-        "level_upper": "level_upper_relative",
-        "level_lower": "level_lower_relative",
-    }.get(level_parameter, "level_relative")
     definitions = []
     if "value" in columns and not any(
         key in columns for key in ("discharge", "absolute levels")
@@ -1986,10 +2058,8 @@ def detect_series(fieldnames, filename):
         (
             ("discharge", "discharge", "observed"),
             ("absolute levels", level_parameter, "observed"),
-            ("relative levels", relative_parameter, "observed"),
             ("forecast discharge", "discharge", "forecast"),
             ("forecast absolute levels", level_parameter, "forecast"),
-            ("forecast levels", relative_parameter, "forecast"),
         )
     )
     series = [
@@ -2008,10 +2078,8 @@ def validate_series_for_object(series, object_type):
             "discharge",
             "level_upper",
             "level_lower",
-            "level_upper_relative",
-            "level_lower_relative",
         },
-        "post": {"level", "level_relative"},
+        "post": {"level"},
     }
     if object_type not in allowed:
         raise ValueError("Выберите тип объекта: гидроузел или гидропост.")
@@ -2104,12 +2172,12 @@ def import_observations(
     station_id_override=None,
 ):
     fieldnames, rows = read_hydrology_csv(path)
-    date_column, series = detect_series(fieldnames, filename)
     station_name, object_type = station_from_filename(filename)
     station_name = station_name_override or station_name
     object_type = object_type_override or object_type
     if object_type_override not in ("hub", "post") or not (river_override or "").strip():
         raise ValueError("Для импорта обязательно укажите реку и тип объекта.")
+    date_column, series = detect_series(fieldnames, filename, object_type)
     validate_series_for_object(series, object_type)
     columns = {normalize_words(name): name for name in fieldnames}
     latitude_column, longitude_column, region_column = metadata_columns(fieldnames)

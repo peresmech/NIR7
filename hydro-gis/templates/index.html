@@ -216,9 +216,6 @@
                 <option value="level_upper">Уровень верхнего бьефа, м</option>
                 <option value="level_lower">Уровень нижнего бьефа, м</option>
                 <option value="level">Уровень воды, м</option>
-                <option value="level_upper_relative">Относительный уровень верхнего бьефа, см</option>
-                <option value="level_lower_relative">Относительный уровень нижнего бьефа, см</option>
-                <option value="level_relative">Относительный уровень на гидропосту, см</option>
               </select>
               <label for="compareSeries">Тип данных</label>
               <select id="compareSeries" name="series_type">
@@ -404,10 +401,7 @@
       ["discharge", "Расход воды"],
       ["level_upper", "Уровень верхнего бьефа"],
       ["level_lower", "Уровень нижнего бьефа"],
-      ["level", "Уровень воды на гидропосту"],
-      ["level_upper_relative", "Относительный уровень верхнего бьефа"],
-      ["level_lower_relative", "Относительный уровень нижнего бьефа"],
-      ["level_relative", "Относительный уровень"]
+      ["level", "Уровень воды на гидропосту"]
     ];
     const stationMeasurements = {{ station_measurements|tojson }};
     function dateAt(offset) {
@@ -498,10 +492,9 @@
       const available = stationMeasurements[selected] || {};
       const station = Array.from(stations).find(el => el.dataset.id === selected);
       const compatible = station && station.dataset.type === "post"
-        ? new Set(["level", "level_relative"])
+        ? new Set(["level"])
         : new Set([
-            "discharge", "level_upper", "level_lower",
-            "level_upper_relative", "level_lower_relative"
+            "discharge", "level_upper", "level_lower"
           ]);
       const visibleParameters = thumbParameters.filter(
         item => available[item[0]] && compatible.has(item[0])

@@ -9,10 +9,40 @@
     .leaflet-popup-content { line-height:1.55; }
     .leaflet-control-attribution { font-size:10px; }
     .leaflet-control-layers-toggle { background-image:none!important; position:relative; }
+    .leaflet-container .leaflet-interactive:focus { outline:none; }
     .leaflet-control-layers-toggle::before {
       content:""; position:absolute; left:10px; top:10px; width:15px; height:2px;
       background:#52677b; box-shadow:0 6px #52677b,0 12px #52677b;
     }
+    .hydro-layer-control { position:relative; font:13px Segoe UI,Arial,sans-serif; }
+    .hydro-layer-toggle { width:42px; height:42px; display:grid; place-items:center;
+      border:1px solid #d5e0e9; border-radius:12px; background:#fff;
+      color:#27445f; box-shadow:0 3px 12px #18324a22; cursor:pointer; }
+    .hydro-layer-toggle:hover,.hydro-layer-control.open .hydro-layer-toggle {
+      border-color:#8eabc2; background:#f4f8fb; }
+    .hydro-layer-toggle svg { width:20px; height:20px; }
+    .hydro-layer-panel { position:absolute; top:50px; right:0; display:none;
+      width:260px; max-height:min(65vh,440px); overflow:auto; padding:13px;
+      border:1px solid #d7e1ea; border-radius:13px; background:#fff;
+      box-shadow:0 12px 30px #18324a2b; color:#26384a; }
+    .hydro-layer-control.open .hydro-layer-panel { display:block; }
+    .hydro-layer-title { margin:0 0 10px; font-size:14px; font-weight:700; color:#18324a; }
+    .hydro-layer-section + .hydro-layer-section { margin-top:12px; padding-top:11px;
+      border-top:1px solid #e8eef3; }
+    .hydro-layer-section-title { display:block; margin-bottom:5px; color:#718397;
+      font-size:10px; font-weight:700; letter-spacing:.08em; text-transform:uppercase; }
+    .hydro-layer-row { display:flex; align-items:center; gap:9px; min-height:34px;
+      padding:4px 6px; border-radius:7px; cursor:pointer; }
+    .hydro-layer-row:hover { background:#f3f7fa; }
+    .hydro-layer-row input { width:15px; height:15px; margin:0; accent-color:#1769aa; }
+    .hydro-layer-swatch { width:12px; height:12px; flex:0 0 12px;
+      border:2px solid currentColor; border-radius:50%; box-sizing:border-box; }
+    .hydro-layer-label { overflow:hidden; color:#30495f; text-overflow:ellipsis; white-space:nowrap; }
+    .hydro-feature-tooltip { padding:5px 9px!important; border:0!important;
+      border-radius:999px!important; background:#18324aee!important; color:#fff!important;
+      box-shadow:0 3px 10px #18324a33!important; font-size:12px!important;
+      font-weight:600; }
+    .hydro-feature-tooltip::before { display:none!important; }
     .station-label { color:#17324b!important; font-weight:700; font-size:12px;
       text-shadow:-1px -1px 2px white,1px -1px 2px white,-1px 1px 2px white,1px 1px 2px white; }
     .station-popup-title { display:block; margin-bottom:3px; }
@@ -101,6 +131,54 @@
     regionsPane.style.zIndex = 350;
     const riversPane = map.createPane("riversPane");
     riversPane.style.zIndex = 360;
+    const layerControl = L.control({position:"topright"});
+    let layerPanel;
+    let regionToggleList;
+    let riverLayerList;
+    layerControl.onAdd = function() {
+      const container = L.DomUtil.create("div", "hydro-layer-control");
+      const toggle = L.DomUtil.create("button", "hydro-layer-toggle", container);
+      toggle.type = "button";
+      toggle.title = "Слои карты";
+      toggle.setAttribute("aria-label", "Слои карты");
+      toggle.setAttribute("aria-expanded", "false");
+      toggle.innerHTML =
+        '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">' +
+        '<path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5" ' +
+        'stroke="currentColor" stroke-width="1.8" stroke-linecap="round" ' +
+        'stroke-linejoin="round"/></svg>';
+      layerPanel = L.DomUtil.create("div", "hydro-layer-panel", container);
+      const title = L.DomUtil.create("h2", "hydro-layer-title", layerPanel);
+      title.textContent = "Слои карты";
+      const regionSection = L.DomUtil.create("div", "hydro-layer-section", layerPanel);
+      const regionTitle = L.DomUtil.create("span", "hydro-layer-section-title", regionSection);
+      regionTitle.textContent = "Территории";
+      regionToggleList = L.DomUtil.create("div", "", regionSection);
+      const riverSection = L.DomUtil.create("div", "hydro-layer-section", layerPanel);
+      const riverTitle = L.DomUtil.create("span", "hydro-layer-section-title", riverSection);
+      riverTitle.textContent = "Реки";
+      riverLayerList = L.DomUtil.create("div", "", riverSection);
+      toggle.addEventListener("click", () => {
+        const open = container.classList.toggle("open");
+        toggle.setAttribute("aria-expanded", String(open));
+      });
+      L.DomEvent.disableClickPropagation(container);
+      L.DomEvent.disableScrollPropagation(layerPanel);
+      return container;
+    };
+    layerControl.addTo(map);
+    function addLayerToggle(list, label, color, checked, onChange) {
+      const row = L.DomUtil.create("label", "hydro-layer-row", list);
+      const input = L.DomUtil.create("input", "", row);
+      input.type = "checkbox";
+      input.checked = checked;
+      const swatch = L.DomUtil.create("span", "hydro-layer-swatch", row);
+      swatch.style.color = color;
+      swatch.style.backgroundColor = color;
+      const text = L.DomUtil.create("span", "hydro-layer-label", row);
+      text.textContent = label;
+      input.addEventListener("change", () => onChange(input.checked));
+    }
     fetch("/resources/regions.geojson")
       .then(response => {
         if (!response.ok) throw new Error("HTTP " + response.status);
@@ -122,10 +200,22 @@
           onEachFeature:(feature, layer) => {
             const label = document.createElement("span");
             label.textContent = feature.properties.name_ru || feature.properties.shapeName;
-            layer.bindTooltip(label);
+            layer.bindTooltip(label, {
+              sticky:true,
+              direction:"top",
+              className:"hydro-feature-tooltip"
+            });
+            layer.on("mouseover", () => layer.setStyle({weight:2,fillOpacity:.25}));
+            layer.on("mouseout", () => regionsLayer.resetStyle(layer));
           }
         });
-        L.control.layers(null, {"Границы субъектов РФ":regionsLayer}).addTo(map);
+        addLayerToggle(
+          regionToggleList,
+          "Границы субъектов РФ",
+          "#7188a0",
+          false,
+          checked => checked ? regionsLayer.addTo(map) : map.removeLayer(regionsLayer)
+        );
       })
       .catch(error => {
         console.error("Не удалось загрузить границы субъектов РФ", error);
@@ -153,13 +243,28 @@
           L.geoJSON(feature, {
             pane:"riversPane",
             style:{color, weight:name === "Волга" ? 4 : 2.5, opacity:.9},
-            onEachFeature:(river, layer) => layer.bindTooltip(river.properties.river)
+            onEachFeature:(river, layer) => layer.bindTooltip(river.properties.river, {
+              sticky:true,
+              direction:"top",
+              className:"hydro-feature-tooltip"
+            })
           }).addTo(group);
           if (name === "Волга") group.addTo(map);
         });
-        const overlays = {};
-        riverGroups.forEach((group, name) => { overlays[name] = group; });
-        L.control.layers(null, overlays, {collapsed:true, position:"topright"}).addTo(map);
+        riverGroups.forEach((group, name) => {
+          let hash = 0;
+          for (const character of name) hash = (hash * 31 + character.charCodeAt(0)) | 0;
+          const color = name === "Волга"
+            ? "#1769aa"
+            : "hsl(" + (Math.abs(hash) % 360) + " 68% 42%)";
+          addLayerToggle(
+            riverLayerList,
+            name,
+            color,
+            map.hasLayer(group),
+            checked => checked ? group.addTo(map) : map.removeLayer(group)
+          );
+        });
       })
       .catch(error => {
         console.error("Не удалось загрузить русловую сеть", error);
@@ -218,10 +323,7 @@
         discharge:"Расход",
         level_upper:"Верхний бьеф",
         level_lower:"Нижний бьеф",
-        level:"Уровень воды",
-        level_upper_relative:"Относительный уровень верхнего бьефа",
-        level_lower_relative:"Относительный уровень нижнего бьефа",
-        level_relative:"Относительный уровень воды"
+        level:"Уровень воды"
       };
       const loaded = station.parameters.map(code => knownParameters[code] || code);
       const expected = station.object_type === "hub"
