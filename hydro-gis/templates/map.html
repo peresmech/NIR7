@@ -38,6 +38,8 @@
     .hydro-layer-swatch { width:12px; height:12px; flex:0 0 12px;
       border:2px solid currentColor; border-radius:50%; box-sizing:border-box; }
     .hydro-layer-label { overflow:hidden; color:#30495f; text-overflow:ellipsis; white-space:nowrap; }
+    .hydro-river-search { box-sizing:border-box; width:100%; margin:0 0 7px; padding:7px 8px;
+      border:1px solid #d5e0e9; border-radius:7px; font:12px Segoe UI,Arial,sans-serif; }
     .hydro-feature-tooltip { padding:5px 9px!important; border:0!important;
       border-radius:999px!important; background:#18324aee!important; color:#fff!important;
       box-shadow:0 3px 10px #18324a33!important; font-size:12px!important;
@@ -92,6 +94,7 @@
       throw new Error("Local Leaflet assets failed to load");
     }
     const stations = {{ stations|tojson }};
+    const stationRivers = {{ station_rivers|tojson }};
     const selectedStation = {{ selected_station|tojson }};
     const pickMode = {{ pick_mode|tojson }};
     const canEdit = {{ can_edit|tojson }};
@@ -157,7 +160,17 @@
       const riverSection = L.DomUtil.create("div", "hydro-layer-section", layerPanel);
       const riverTitle = L.DomUtil.create("span", "hydro-layer-section-title", riverSection);
       riverTitle.textContent = "Реки";
+      const riverSearch = L.DomUtil.create("input", "hydro-river-search", riverSection);
+      riverSearch.type = "search";
+      riverSearch.placeholder = "Найти реку";
+      riverSearch.setAttribute("aria-label", "Найти реку в слоях карты");
       riverLayerList = L.DomUtil.create("div", "", riverSection);
+      riverSearch.addEventListener("input", () => {
+        const query = riverSearch.value.trim().toLocaleLowerCase();
+        for (const row of riverLayerList.children) {
+          row.hidden = !row.textContent.toLocaleLowerCase().includes(query);
+        }
+      });
       toggle.addEventListener("click", () => {
         const open = container.classList.toggle("open");
         toggle.setAttribute("aria-expanded", String(open));
@@ -178,6 +191,7 @@
       const text = L.DomUtil.create("span", "hydro-layer-label", row);
       text.textContent = label;
       input.addEventListener("change", () => onChange(input.checked));
+      return row;
     }
     fetch("/resources/regions.geojson")
       .then(response => {
@@ -228,8 +242,14 @@
       })
       .then(data => {
         const riverGroups = new Map();
+        const visibleRiverKeys = new Set(
+          stationRivers.map(name => name.toLocaleLowerCase().replaceAll("ё", "е"))
+        );
         const riverNames = [...new Set(data.features.map(feature => feature.properties.river))]
-          .filter(Boolean).sort((a, b) => a.localeCompare(b, "ru"));
+          .filter(name => name && visibleRiverKeys.has(
+            name.toLocaleLowerCase().replaceAll("ё", "е")
+          ))
+          .sort((a, b) => a.localeCompare(b, "ru"));
         riverNames.forEach(name => riverGroups.set(name, L.layerGroup()));
         data.features.forEach(feature => {
           const name = feature.properties.river;
@@ -243,11 +263,15 @@
           L.geoJSON(feature, {
             pane:"riversPane",
             style:{color, weight:name === "Волга" ? 4 : 2.5, opacity:.9},
-            onEachFeature:(river, layer) => layer.bindTooltip(river.properties.river, {
-              sticky:true,
-              direction:"top",
-              className:"hydro-feature-tooltip"
-            })
+            onEachFeature:(river, layer) => {
+              const label = document.createElement("span");
+              label.textContent = river.properties.river;
+              layer.bindTooltip(label, {
+                sticky:true,
+                direction:"top",
+                className:"hydro-feature-tooltip"
+              });
+            }
           }).addTo(group);
           if (name === "Волга") group.addTo(map);
         });

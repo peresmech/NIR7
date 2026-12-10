@@ -19,6 +19,9 @@
     .shared-point input,.shared-point select { box-sizing:border-box; width:100%; margin:0; }
     .shared-point p { grid-column:1/-1; margin:0; color:#63788d; font-size:13px; }
     .shared-point label { display:grid; gap:4px; color:#52677b; font-size:13px; }
+    .shared-point details { grid-column:1/-1; border-top:1px solid #e8eef3; padding-top:10px; }
+    .shared-point summary { color:#30495f; font-size:13px; cursor:pointer; }
+    .shared-point details p { margin:8px 0; }
     .map-picker { display:none; width:100%; height:320px; border:1px solid #ccd8e5; }
     .map-picker.open { display:block; }
     .ok { color:#18794e; } .error { color:#b42318; }
@@ -81,6 +84,32 @@
         </select>
         </label>
         <button id="sharedMapButton" type="button">Выбрать точку на карте</button>
+        <details>
+          <summary>Положение на реке — необязательно</summary>
+          <p>Если порядок уже известен, можно связать точку с соседями. При выборе
+            только одного соседа приложение по возможности достроит связь само.
+            Это не требуется для обычной загрузки данных.</p>
+          <label>Предыдущий объект — выше по течению
+            <select id="sharedUpstream" name="shared_upstream_station_id">
+              <option value="">Не указывать</option>
+              {% for station in all_stations %}
+              <option value="{{ station.station_id }}" data-river="{{ station.river or '' }}">
+                {{ station.display_name }} · {{ station.river or "Река не указана" }}
+              </option>
+              {% endfor %}
+            </select>
+          </label>
+          <label>Следующий объект — ниже по течению
+            <select id="sharedDownstream" name="shared_downstream_station_id">
+              <option value="">Не указывать</option>
+              {% for station in all_stations %}
+              <option value="{{ station.station_id }}" data-river="{{ station.river or '' }}">
+                {{ station.display_name }} · {{ station.river or "Река не указана" }}
+              </option>
+              {% endfor %}
+            </select>
+          </label>
+        </details>
       </div>
       <iframe id="sharedMapPicker" class="map-picker" title="Выбор координат общей точки"
               src="/map?pick=1"></iframe>
@@ -96,6 +125,20 @@
       Единицы берутся из справочника параметров; в исходных CSV отдельного поля
       с единицами нет. Загруженные файлы обрабатываются отдельно:
       ошибка в одном не отменяет остальные.</p>
+    <details>
+      <summary>Добавить русло реки на карту (необязательно)</summary>
+      <p>Для новой реки можно загрузить готовый GeoJSON с линиями в координатах
+        WGS84. В свойствах каждой линии укажите название в поле <code>river</code>
+        или <code>name</code>. Новые линии будут храниться вместе с данными
+        приложения; при загрузке новой версии программы их повторно добавлять не
+        нужно. Этот шаг не обязателен для импорта CSV и не создаёт объекты.</p>
+      <form method="post" action="/admin/river-network" enctype="multipart/form-data">
+        <label for="riverNetworkFile">GeoJSON русловых линий</label>
+        <input id="riverNetworkFile" name="river_network" type="file"
+               accept=".geojson,.json,application/geo+json,application/json" required>
+        <button type="submit">Добавить реки на карту</button>
+      </form>
+    </details>
     <script>
       const sharedPicker = document.getElementById("sharedMapPicker");
         const stationSelect = document.getElementById("sharedStationId");
@@ -105,6 +148,21 @@
         const latitudeInput = document.getElementById("sharedLat");
         const longitudeInput = document.getElementById("sharedLon");
         const regionSelect = document.getElementById("sharedRegion");
+        const upstreamSelect = document.getElementById("sharedUpstream");
+        const downstreamSelect = document.getElementById("sharedDownstream");
+        function updateRiverNeighbors() {
+          const river = riverInput.value.trim().toLocaleLowerCase().replaceAll("ё", "е");
+          [upstreamSelect, downstreamSelect].forEach(select => {
+            for (const option of select.options) {
+              if (!option.value) continue;
+              const sameRiver = option.dataset.river.trim().toLocaleLowerCase()
+                .replaceAll("ё", "е") === river;
+              option.hidden = !sameRiver || option.value === stationSelect.value;
+              option.disabled = option.hidden;
+              if (option.selected && option.disabled) select.value = "";
+            }
+          });
+        }
         stationSelect.addEventListener("change", function() {
           const option = stationSelect.selectedOptions[0];
           if (!option || !option.value) {
@@ -114,6 +172,7 @@
             latitudeInput.value = "";
             longitudeInput.value = "";
             regionSelect.value = "";
+            updateRiverNeighbors();
             return;
           }
           nameInput.value = option.dataset.name;
@@ -122,7 +181,10 @@
           latitudeInput.value = option.dataset.lat;
           longitudeInput.value = option.dataset.lon;
           regionSelect.value = option.dataset.region;
+          updateRiverNeighbors();
         });
+        riverInput.addEventListener("input", updateRiverNeighbors);
+        updateRiverNeighbors();
         if (stationSelect.value) {
           stationSelect.dispatchEvent(new Event("change"));
         }
@@ -160,8 +222,9 @@
     </table>
 
     <h3>Перенос данных между экземплярами</h3>
-    <p>Сжатый пакет содержит объекты, справочник показателей и наблюдения. Пароли,
-      ключи доступа и журналы в него не включаются. Импорт объединяет данные:
+    <p>Сжатый пакет содержит объекты, справочник показателей, наблюдения и
+      добавленные линии рек. Пароли, ключи доступа и журналы в него не включаются.
+      Импорт объединяет данные:
       совпадающие записи наблюдений обновляются, остальные остаются на месте.</p>
     <p><a href="/admin/data-export">Скачать переносимый пакет HydroGIS (.json.gz)</a></p>
     <form method="post" action="/admin/data-import" enctype="multipart/form-data">

@@ -1,5 +1,6 @@
 import gzip
 import hashlib
+import heapq
 import hmac
 import io
 import json
@@ -20,6 +21,7 @@ import pandas as pd
 from flask import (
     Flask,
     has_request_context,
+    jsonify,
     redirect,
     render_template,
     request,
@@ -179,7 +181,9 @@ else:
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 RESOURCES_DIR = (PROJECT_DIR / "resources") if getattr(sys, "frozen", False) else (APP_DIR / "resources")
 RESOURCES_DIR.mkdir(parents=True, exist_ok=True)
-with (RESOURCES_DIR / "network_edges.geojson").open(encoding="utf-8") as river_file:
+RIVER_NETWORK_PATH = RESOURCES_DIR / "network_edges.geojson"
+USER_RIVER_NETWORK_PATH = DATA_DIR / "river_networks.geojson"
+with RIVER_NETWORK_PATH.open(encoding="utf-8") as river_file:
     RIVER_NAMES = tuple(sorted({
         feature["properties"]["river"]
         for feature in json.load(river_file)["features"]
@@ -209,7 +213,291 @@ app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
 @app.context_processor
 def inject_regions():
-    return {"regions": REGIONS, "rivers": RIVER_NAMES}
+    river_names = set(RIVER_NAMES)
+    if USER_RIVER_NETWORK_PATH.is_file():
+        river_names.update(
+            feature["properties"]["river"]
+            for feature in load_river_network(USER_RIVER_NETWORK_PATH)["features"]
+        )
+    if DB_PATH.is_file():
+        con = connect_db()
+        has_stations = con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stations'"
+        ).fetchone()
+        if has_stations:
+            river_names.update(
+                row["river"]
+                for row in con.execute(
+                    "SELECT DISTINCT river FROM stations "
+                    "WHERE river IS NOT NULL AND river!=''"
+                )
+            )
+        con.close()
+    return {
+        "regions": REGIONS,
+        "rivers": tuple(sorted(river_names, key=str.casefold)),
+    }
+
+
+def load_river_network(path):
+    with path.open(encoding="utf-8") as network_file:
+        return json.load(network_file)
+
+
+def normalize_river_network(document):
+    if not isinstance(document, dict) or document.get("type") != "FeatureCollection":
+        raise ValueError("Файл должен содержать GeoJSON FeatureCollection.")
+    crs = document.get("crs")
+    if crs is not None:
+        crs_name = (
+            crs.get("properties", {}).get("name")
+            if isinstance(crs, dict) and isinstance(crs.get("properties"), dict)
+            else None
+        )
+        if not isinstance(crs_name, str) or not re.search(
+            r"(?:4326|CRS84)$", crs_name, re.IGNORECASE
+        ):
+            raise ValueError("Координаты GeoJSON должны использовать WGS84 (EPSG:4326).")
+    features = document.get("features")
+    if not isinstance(features, list) or not features or len(features) > 50000:
+        raise ValueError("В GeoJSON должны быть линейные объекты (не более 50 000).")
+    normalized = []
+    for feature in features:
+        if not isinstance(feature, dict) or feature.get("type") != "Feature":
+            raise ValueError("GeoJSON содержит объект неверного формата.")
+        geometry = feature.get("geometry")
+        if not isinstance(geometry, dict) or geometry.get("type") not in (
+            "LineString",
+            "MultiLineString",
+        ):
+            raise ValueError("Поддерживаются только линии рек LineString/MultiLineString.")
+        properties = feature.get("properties")
+        if not isinstance(properties, dict):
+            properties = {}
+        river = properties.get("river") or properties.get("name")
+        if not isinstance(river, str) or not river.strip() or len(river.strip()) > 120:
+            raise ValueError("У каждой линии должно быть название в поле river или name.")
+        river = canonical_river(river.strip())
+        raw_lines = (
+            [geometry.get("coordinates")]
+            if geometry["type"] == "LineString"
+            else geometry.get("coordinates")
+        )
+        if not isinstance(raw_lines, list) or not raw_lines:
+            raise ValueError(f"У реки «{river}» отсутствуют координаты.")
+        lines = []
+        for line in raw_lines:
+            if not isinstance(line, list) or len(line) < 2:
+                raise ValueError(f"Линия «{river}» должна содержать минимум две точки.")
+            points = []
+            for point in line:
+                if (
+                    not isinstance(point, list)
+                    or len(point) < 2
+                    or isinstance(point[0], bool)
+                    or isinstance(point[1], bool)
+                ):
+                    raise ValueError(f"В линии «{river}» найдена некорректная координата.")
+                try:
+                    longitude, latitude = float(point[0]), float(point[1])
+                except (OverflowError, TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"В линии «{river}» найдена некорректная координата."
+                    ) from exc
+                if (
+                    not math.isfinite(longitude)
+                    or not math.isfinite(latitude)
+                    or not -180 <= longitude <= 180
+                    or not -90 <= latitude <= 90
+                ):
+                    raise ValueError(
+                        f"В линии «{river}» координаты должны быть в WGS84 (долгота, широта)."
+                    )
+                points.append([longitude, latitude])
+            lines.append(points)
+        normalized.append(
+            {
+                "type": "Feature",
+                "properties": {"river": river},
+                "geometry": {
+                    "type": geometry["type"],
+                    "coordinates": lines[0] if geometry["type"] == "LineString" else lines,
+                },
+            }
+        )
+    return {"type": "FeatureCollection", "features": normalized}
+
+
+def merge_user_river_network(network):
+    existing = (
+        load_river_network(USER_RIVER_NETWORK_PATH)
+        if USER_RIVER_NETWORK_PATH.is_file()
+        else {"type": "FeatureCollection", "features": []}
+    )
+    replacements = {
+        feature["properties"]["river"].casefold()
+        for feature in network["features"]
+    }
+    merged = {
+        "type": "FeatureCollection",
+        "features": [
+            feature
+            for feature in existing["features"]
+            if feature["properties"]["river"].casefold() not in replacements
+        ] + network["features"],
+    }
+    temporary_path = USER_RIVER_NETWORK_PATH.with_suffix(".geojson.tmp")
+    temporary_path.write_text(
+        json.dumps(merged, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
+    )
+    os.replace(temporary_path, USER_RIVER_NETWORK_PATH)
+
+
+def reorder_stations_by_flow(con, river):
+    rows = con.execute(
+        "SELECT station_id,sort_order,display_name,downstream_station_id "
+        "FROM stations WHERE river=?",
+        (river,),
+    ).fetchall()
+    by_id = {row["station_id"]: row for row in rows}
+    indegree = {station_id: 0 for station_id in by_id}
+    for row in rows:
+        downstream_id = row["downstream_station_id"]
+        if downstream_id in indegree:
+            indegree[downstream_id] += 1
+
+    def station_order_key(station_id):
+        return (
+            by_id[station_id]["sort_order"] or 0,
+            by_id[station_id]["display_name"].casefold(),
+            station_id,
+        )
+
+    ready = [
+        station_order_key(station_id)
+        for station_id, degree in indegree.items()
+        if degree == 0
+    ]
+    heapq.heapify(ready)
+    ordered = []
+    while ready:
+        _, _, station_id = heapq.heappop(ready)
+        ordered.append(station_id)
+        downstream_id = by_id[station_id]["downstream_station_id"]
+        if downstream_id in indegree:
+            indegree[downstream_id] -= 1
+            if indegree[downstream_id] == 0:
+                heapq.heappush(ready, station_order_key(downstream_id))
+    if len(ordered) != len(rows):
+        raise ValueError("В связях объектов найдена замкнутая цепочка.")
+    for order, station_id in enumerate(ordered, start=1):
+        con.execute(
+            "UPDATE stations SET sort_order=? WHERE station_id=?",
+            (order * 10, station_id),
+        )
+
+
+def link_station_on_river(con, station_id, upstream_station_id, downstream_station_id):
+    if not upstream_station_id and not downstream_station_id:
+        return
+    station = con.execute(
+        "SELECT station_id,river,downstream_station_id FROM stations WHERE station_id=?",
+        (station_id,),
+    ).fetchone()
+    if station is None:
+        raise ValueError("Объект для связи не найден.")
+    if station_id in (upstream_station_id, downstream_station_id):
+        raise ValueError("Объект не может быть связан сам с собой.")
+
+    upstream = (
+        con.execute(
+            "SELECT station_id,river,downstream_station_id FROM stations WHERE station_id=?",
+            (upstream_station_id,),
+        ).fetchone()
+        if upstream_station_id
+        else None
+    )
+    downstream = (
+        con.execute(
+            "SELECT station_id,river,downstream_station_id FROM stations WHERE station_id=?",
+            (downstream_station_id,),
+        ).fetchone()
+        if downstream_station_id
+        else None
+    )
+    if upstream_station_id and upstream is None:
+        raise ValueError("Выбранный предыдущий объект не найден.")
+    if downstream_station_id and downstream is None:
+        raise ValueError("Выбранный следующий объект не найден.")
+    for neighbor in (upstream, downstream):
+        if neighbor and neighbor["river"] != station["river"]:
+            raise ValueError("Предыдущий и следующий объекты должны быть на той же реке.")
+
+    if upstream and not downstream:
+        if upstream["downstream_station_id"] == station_id:
+            downstream = con.execute(
+                "SELECT station_id,river,downstream_station_id FROM stations "
+                "WHERE station_id=?",
+                (station["downstream_station_id"],),
+            ).fetchone()
+        else:
+            downstream = con.execute(
+                "SELECT station_id,river,downstream_station_id FROM stations "
+                "WHERE station_id=?",
+                (upstream["downstream_station_id"],),
+            ).fetchone()
+        downstream_station_id = downstream["station_id"] if downstream else None
+    elif downstream and not upstream:
+        predecessors = con.execute(
+            """
+            SELECT station_id,river,downstream_station_id FROM stations
+            WHERE downstream_station_id=? AND station_id<>?
+            """,
+            (downstream_station_id, station_id),
+        ).fetchall()
+        if len(predecessors) == 1 and predecessors[0]["river"] == station["river"]:
+            upstream = predecessors[0]
+            upstream_station_id = upstream["station_id"]
+    if downstream and downstream["river"] != station["river"]:
+        raise ValueError("Предыдущий и следующий объекты должны быть на той же реке.")
+
+    if station["downstream_station_id"] not in (None, downstream_station_id):
+        raise ValueError(
+            "У объекта уже указан другой следующий объект; измените связь в карточке."
+        )
+    if upstream and upstream["downstream_station_id"] not in (
+        None,
+        station_id,
+        downstream_station_id,
+    ):
+        raise ValueError(
+            "У предыдущего объекта уже есть другой следующий объект; связь не изменена."
+        )
+    next_id = downstream_station_id
+    visited = set()
+    while next_id and next_id not in visited:
+        if next_id in (station_id, upstream_station_id):
+            raise ValueError("Связь создаст замкнутую цепочку объектов.")
+        visited.add(next_id)
+        row = con.execute(
+            "SELECT downstream_station_id FROM stations WHERE station_id=?",
+            (next_id,),
+        ).fetchone()
+        next_id = row["downstream_station_id"] if row else None
+
+    if downstream_station_id:
+        con.execute(
+            "UPDATE stations SET downstream_station_id=? WHERE station_id=?",
+            (downstream_station_id, station_id),
+        )
+    if upstream:
+        con.execute(
+            "UPDATE stations SET downstream_station_id=? WHERE station_id=?",
+            (station_id, upstream_station_id),
+        )
+    if upstream or downstream_station_id:
+        reorder_stations_by_flow(con, station["river"])
 
 
 def canonical_river(value):
@@ -458,7 +746,14 @@ def init_database():
                     object_type=excluded.object_type,
                     river_section=excluded.river_section,
                     region=excluded.region,
-                    sort_order=excluded.sort_order,
+                    sort_order=CASE
+                        WHEN stations.downstream_station_id IS NOT NULL OR EXISTS(
+                            SELECT 1 FROM stations AS linked
+                            WHERE linked.downstream_station_id=stations.station_id
+                        )
+                        THEN stations.sort_order
+                        ELSE excluded.sort_order
+                    END,
                     source_istok=COALESCE(excluded.source_istok,stations.source_istok)
                 """,
                 (
@@ -567,6 +862,17 @@ def init_database():
         f"DELETE FROM parameters WHERE code NOT IN ({placeholders})",
         allowed_codes,
     )
+    for row in con.execute(
+        "SELECT DISTINCT river FROM stations WHERE river IS NOT NULL AND river!=''"
+    ):
+        try:
+            reorder_stations_by_flow(con, row["river"])
+        except ValueError as exc:
+            app.logger.warning(
+                "Could not sort the %s station group by flow direction: %s",
+                row["river"],
+                exc,
+            )
     con.commit()
     con.close()
 
@@ -744,6 +1050,13 @@ def map_page():
         GROUP BY station,parameter
         """
     ).fetchall()
+    station_rivers = [
+        row["river"]
+        for row in con.execute(
+            "SELECT DISTINCT river FROM stations WHERE river IS NOT NULL AND river!='' "
+            "ORDER BY river COLLATE NOCASE"
+        )
+    ]
     con.close()
     station_measurements = {}
     for row in measurement_rows:
@@ -774,6 +1087,7 @@ def map_page():
     return render_template(
         "map.html",
         stations=visible_rows,
+        station_rivers=station_rivers,
         selected_station=station_id,
         center=center,
         pick_mode=pick_mode,
@@ -794,10 +1108,57 @@ def region_boundaries():
 @app.route("/resources/network_edges.geojson")
 @login_required
 def river_network():
-    return send_file(
-        RESOURCES_DIR / "network_edges.geojson",
-        mimetype="application/geo+json",
-        conditional=True,
+    network = load_river_network(RIVER_NETWORK_PATH)
+    if USER_RIVER_NETWORK_PATH.is_file():
+        custom_network = load_river_network(USER_RIVER_NETWORK_PATH)
+        custom_rivers = {
+            feature["properties"]["river"].casefold()
+            for feature in custom_network["features"]
+        }
+        network["features"] = [
+            feature
+            for feature in network["features"]
+            if feature["properties"]["river"].casefold() not in custom_rivers
+        ] + custom_network["features"]
+    return jsonify(network)
+
+
+@app.route("/admin/river-network", methods=["POST"])
+@login_required
+def import_river_network():
+    if not is_admin():
+        return "Доступ запрещён", 403
+    upload = request.files.get("river_network")
+    if not upload or not upload.filename:
+        return redirect(url_for("admin", error="Выберите GeoJSON-файл с русловыми линиями."))
+    try:
+        raw = upload.read()
+        if not raw:
+            raise ValueError("Выбран пустой файл.")
+        if len(raw) > 24 * 1024 * 1024:
+            raise ValueError("Размер GeoJSON не должен превышать 24 МБ.")
+        document = json.loads(raw.decode("utf-8-sig"))
+        network = normalize_river_network(document)
+        merge_user_river_network(network)
+    except (UnicodeDecodeError, json.JSONDecodeError, OSError, ValueError) as exc:
+        app.logger.warning("River GeoJSON import failed: %s", exc)
+        return redirect(url_for("admin", error=f"Не удалось добавить линии рек: {exc}"))
+    river_names = sorted(
+        {feature["properties"]["river"] for feature in network["features"]},
+        key=str.casefold,
+    )
+    audit(
+        "Загрузка сети рек",
+        f"Добавлены геометрии: {', '.join(river_names)} ({len(network['features'])} линий)",
+    )
+    return redirect(
+        url_for(
+            "admin",
+            message=(
+                f"Речная сеть обновлена: {', '.join(river_names)} "
+                f"({len(network['features'])} линий)."
+            ),
+        )
     )
 
 
@@ -1215,6 +1576,8 @@ def export_data_bundle():
             )
         ],
     }
+    if USER_RIVER_NETWORK_PATH.is_file():
+        bundle["river_network"] = load_river_network(USER_RIVER_NETWORK_PATH)
     con.close()
     serialized = json.dumps(
         bundle, ensure_ascii=False, allow_nan=False, separators=(",", ":")
@@ -1223,7 +1586,9 @@ def export_data_bundle():
     output.seek(0)
     audit(
         "Экспорт данных",
-        f"Объекты: {len(bundle['stations'])}, наблюдения: {len(bundle['observations'])}",
+        f"Объекты: {len(bundle['stations'])}, "
+        f"наблюдения: {len(bundle['observations'])}, "
+        f"линий рек: {len(bundle.get('river_network', {}).get('features', []))}",
     )
     return send_file(
         output,
@@ -1263,6 +1628,12 @@ def import_data_bundle():
         return "Пакет должен содержать списки объектов, показателей и наблюдений.", 400
     if max(map(len, (stations, parameters, observations))) > 1_000_000:
         return "Пакет содержит слишком много записей.", 400
+    river_network = None
+    if "river_network" in bundle:
+        try:
+            river_network = normalize_river_network(bundle["river_network"])
+        except ValueError as exc:
+            return f"В пакете найдена некорректная сеть рек: {exc}", 400
 
     station_fields = (
         "station_id", "display_name", "river", "lat", "lon", "db_station",
@@ -1420,9 +1791,20 @@ def import_data_bundle():
         return f"Не удалось импортировать пакет; изменения отменены: {exc}", 400
     finally:
         con.close()
+    if river_network:
+        try:
+            merge_user_river_network(river_network)
+        except OSError as exc:
+            app.logger.exception("HydroGIS data imported but river network could not be saved")
+            return (
+                "Данные импортированы, но не удалось сохранить линии рек: "
+                f"{exc}",
+                500,
+            )
     audit(
         "Импорт данных",
-        f"Объекты: {len(normalized_stations)}, наблюдения: {len(normalized_observations)}",
+        f"Объекты: {len(normalized_stations)}, наблюдения: {len(normalized_observations)}, "
+        f"линий рек: {len(river_network['features']) if river_network else 0}",
     )
     return redirect(
         url_for(
@@ -1505,7 +1887,7 @@ def admin():
         return "Доступ запрещён", 403
 
     message = request.args.get("message")
-    error = None
+    error = request.args.get("error")
     if request.method == "POST":
         files = [
             file for file in request.files.getlist("csv_files")
@@ -1522,6 +1904,12 @@ def admin():
             shared_region = canonical_region(shared_region_text)
             shared_object_type = request.form.get("shared_object_type", "").strip()
             shared_river = canonical_river(request.form.get("shared_river", ""))
+            upstream_station_id = request.form.get(
+                "shared_upstream_station_id", ""
+            ).strip()
+            downstream_station_id = request.form.get(
+                "shared_downstream_station_id", ""
+            ).strip()
             latitude_text = request.form.get("shared_lat", "").strip()
             longitude_text = request.form.get("shared_lon", "").strip()
             if not shared_river:
@@ -1557,6 +1945,27 @@ def admin():
                         longitude_text = str(selected_station["lon"])
                     if not shared_region_text:
                         shared_region = selected_station["region"]
+
+            if not error and (upstream_station_id or downstream_station_id):
+                neighbor_ids = [
+                    station_id
+                    for station_id in (upstream_station_id, downstream_station_id)
+                    if station_id
+                ]
+                con = connect_db()
+                neighbors = {
+                    row["station_id"]: row["river"]
+                    for row in con.execute(
+                        f"SELECT station_id,river FROM stations WHERE station_id IN "
+                        f"({','.join('?' for _ in neighbor_ids)})",
+                        neighbor_ids,
+                    )
+                }
+                con.close()
+                if len(neighbors) != len(neighbor_ids):
+                    error = "Не удалось найти выбранный соседний объект."
+                elif any(river != shared_river for river in neighbors.values()):
+                    error = "Выберите предыдущий и следующий объекты на той же реке."
 
             coordinates = None
             if not error and latitude_text and longitude_text:
@@ -1601,6 +2010,8 @@ def admin():
                             region_override=shared_region,
                             river_override=shared_river,
                             station_id_override=shared_station_id or None,
+                            upstream_station_id=upstream_station_id or None,
+                            downstream_station_id=downstream_station_id or None,
                         )
                         imported += 1
                     except (OSError, UnicodeError, csv.Error, ValueError, sqlite3.Error) as exc:
@@ -1619,7 +2030,7 @@ def admin():
     all_stations = con.execute(
         """
         SELECT station_id,display_name,river,object_type,lat,lon,region
-        FROM stations ORDER BY display_name
+        FROM stations ORDER BY river,COALESCE(sort_order,0),display_name
         """
     ).fetchall()
     imports = con.execute(
@@ -1717,11 +2128,20 @@ def create_station():
         if column not in station_columns:
             con.execute(f"ALTER TABLE stations ADD COLUMN {column} {definition}")
 
-    if downstream_station_id and not con.execute(
-        "SELECT 1 FROM stations WHERE station_id=?", (downstream_station_id,)
-    ).fetchone():
+    next_station_record = (
+        con.execute(
+            "SELECT river FROM stations WHERE station_id=?",
+            (downstream_station_id,),
+        ).fetchone()
+        if downstream_station_id
+        else None
+    )
+    if downstream_station_id and next_station_record is None:
         con.close()
         return "Следующий объект не найден.", 400
+    if next_station_record and next_station_record["river"] != river:
+        con.close()
+        return "Следующий объект должен относиться к той же реке.", 400
     next_id = downstream_station_id
     visited = set()
     while next_id and next_id not in visited:
@@ -1748,56 +2168,64 @@ def create_station():
             (river,),
         ).fetchone()[0]
     )
-    with con:
-        con.execute(
-            """
-            INSERT INTO stations(
-                station_id,display_name,river,lat,lon,db_station,
-                object_type,river_section,region,sort_order,
-                source_name,source_type,source_note,source_istok,source_stok,
-                downstream_station_id,tp
-            )
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(station_id) DO UPDATE SET
-                display_name=excluded.display_name,
-                river=excluded.river,
-                lat=excluded.lat,
-                lon=excluded.lon,
-                db_station=excluded.db_station,
-                object_type=excluded.object_type,
-                river_section=excluded.river_section,
-                region=excluded.region,
-                source_name=excluded.source_name,
-                source_type=excluded.source_type,
-                source_note=excluded.source_note,
-                source_istok=excluded.source_istok,
-                source_stok=excluded.source_stok,
-                downstream_station_id=excluded.downstream_station_id,
-                tp=excluded.tp,
-                sort_order=excluded.sort_order
-            """,
-            (
-                station_id, display_name, river, lat_value, lon_value, station_id,
-                object_type, river_section, region, sort_order,
-                source_name, source_type, source_note, source_istok, source_stok,
-                downstream_station_id or None, tp,
-            ),
-        )
-        if previous_downstream and previous_downstream != downstream_station_id:
-            previous_source = previous["source_stok"] or previous["river"] or ""
+    try:
+        with con:
+            ensure_station_river_move(con, station_id, river)
             con.execute(
                 """
-                UPDATE stations SET source_istok=NULL
-                WHERE station_id=? AND source_istok=?
+                INSERT INTO stations(
+                    station_id,display_name,river,lat,lon,db_station,
+                    object_type,river_section,region,sort_order,
+                    source_name,source_type,source_note,source_istok,source_stok,
+                    downstream_station_id,tp
+                )
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(station_id) DO UPDATE SET
+                    display_name=excluded.display_name,
+                    river=excluded.river,
+                    lat=excluded.lat,
+                    lon=excluded.lon,
+                    db_station=excluded.db_station,
+                    object_type=excluded.object_type,
+                    river_section=excluded.river_section,
+                    region=excluded.region,
+                    source_name=excluded.source_name,
+                    source_type=excluded.source_type,
+                    source_note=excluded.source_note,
+                    source_istok=excluded.source_istok,
+                    source_stok=excluded.source_stok,
+                    downstream_station_id=excluded.downstream_station_id,
+                    tp=excluded.tp,
+                    sort_order=excluded.sort_order
                 """,
-                (previous_downstream, previous_source),
+                (
+                    station_id, display_name, river, lat_value, lon_value, station_id,
+                    object_type, river_section, region, sort_order,
+                    source_name, source_type, source_note, source_istok, source_stok,
+                    downstream_station_id or None, tp,
+                ),
             )
-        if downstream_station_id:
-            next_source = source_stok or river
-            con.execute(
-                "UPDATE stations SET source_istok=? WHERE station_id=?",
-                (next_source or None, downstream_station_id),
+            if previous_downstream and previous_downstream != downstream_station_id:
+                previous_source = previous["source_stok"] or previous["river"] or ""
+                con.execute(
+                    """
+                    UPDATE stations SET source_istok=NULL
+                    WHERE station_id=? AND source_istok=?
+                    """,
+                    (previous_downstream, previous_source),
+                )
+            if downstream_station_id:
+                next_source = source_stok or river
+                con.execute(
+                    "UPDATE stations SET source_istok=? WHERE station_id=?",
+                    (next_source or None, downstream_station_id),
+                )
+            link_station_on_river(
+                con, station_id, None, downstream_station_id or None
             )
+    except ValueError as exc:
+        con.close()
+        return str(exc), 400
     con.commit()
     con.close()
     audit("Справочник объектов", f"Создан/изменён объект {station_id}: {display_name}")
@@ -1883,6 +2311,23 @@ def station_from_filename(filename):
     return name, "hub" if is_hub else "post"
 
 
+def ensure_station_river_move(con, station_id, river):
+    station = con.execute(
+        "SELECT river,downstream_station_id FROM stations WHERE station_id=?",
+        (station_id,),
+    ).fetchone()
+    if not station or station["river"] == river:
+        return
+    has_linked_neighbor = station["downstream_station_id"] or con.execute(
+        "SELECT 1 FROM stations WHERE downstream_station_id=? LIMIT 1",
+        (station_id,),
+    ).fetchone()
+    if has_linked_neighbor:
+        raise ValueError(
+            "Сначала измените связи объекта с соседями, затем переносите его на другую реку."
+        )
+
+
 def find_or_create_station(
     con,
     filename,
@@ -1910,6 +2355,7 @@ def find_or_create_station(
         ).fetchone()
         if existing is None:
             raise ValueError("Выбранный объект не найден.")
+        ensure_station_river_move(con, station_id_override, river)
         latitude, longitude = coordinates or (None, None)
         sort_order = existing["sort_order"]
         if existing["river"] != river:
@@ -1947,6 +2393,7 @@ def find_or_create_station(
         stations[0] if len(stations) == 1 else None
     )
     if match:
+        ensure_station_river_move(con, match["station_id"], river)
         latitude, longitude = coordinates or (None, None)
         sort_order = match["sort_order"]
         if match["river"] != river:
@@ -2170,6 +2617,8 @@ def import_observations(
     region_override=None,
     river_override=None,
     station_id_override=None,
+    upstream_station_id=None,
+    downstream_station_id=None,
 ):
     fieldnames, rows = read_hydrology_csv(path)
     station_name, object_type = station_from_filename(filename)
@@ -2249,6 +2698,12 @@ def import_observations(
                 object_type_override,
                 river_override,
                 station_id_override,
+            )
+            link_station_on_river(
+                con,
+                station_id,
+                upstream_station_id,
+                downstream_station_id,
             )
             station_location = con.execute(
                 "SELECT lat,lon FROM stations WHERE station_id=?", (station_id,)
