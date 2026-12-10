@@ -36,16 +36,16 @@
   </datalist>
   <header><strong>Администрирование</strong><div><a href="/">К приложению</a> &nbsp; <a href="/logout">Выход</a></div></header>
   <main>
-    <h2>Загрузка гидрологических данных</h2>
+    <h2>Загрузка данных в существующую или новую точку</h2>
     {% if message %}<p class="ok">{{ message }}</p>{% endif %}
     {% if error %}<p class="error">{{ error }}</p>{% endif %}
     <form class="upload-form" method="post" enctype="multipart/form-data">
       <label for="csvFiles">Выберите один или несколько CSV-файлов</label>
       <input id="csvFiles" type="file" name="csv_files" accept=".csv,text/csv" multiple required>
       <div class="shared-point">
-        <p>Укажите реку и тип объекта для файлов. Выберите существующий объект,
-          чтобы добавить к нему данные; или укажите общее название и координаты,
-          чтобы связать выбранные файлы с одной новой точкой.</p>
+        <p>Чтобы добавить данные к существующей точке, выберите её. Если оставить
+          выбор пустым, программа найдёт точку по имени файла или создаст новую.
+          Укажите реку и тип; координаты можно добавить сейчас или позже.</p>
         <label>Добавить данные к существующему объекту
           <select id="sharedStationId" name="shared_station_id">
             <option value="">Создать или найти объект по названию</option>
@@ -121,7 +121,8 @@
       Если в CSV есть столбцы <code>lat/lon</code> или
       <code>широта/долгота</code>, координаты добавляются автоматически.
       Для пакета файлов координаты можно указать выше или выбрать точку на карте.
-      Без координат новый объект не появится на карте.
+      Без координат новый объект сохранится в списке и будет доступен для графиков,
+      но маркер появится после указания координат.
       Единицы берутся из справочника параметров; в исходных CSV отдельного поля
       с единицами нет. Загруженные файлы обрабатываются отдельно:
       ошибка в одном не отменяет остальные.</p>
@@ -234,7 +235,7 @@
     </form>
 
     <h3>Добавить объект вручную</h3>
-    <p>Если в CSV не было координат, импорт создаёт объект без координат. Их можно добавить здесь.</p>
+    <p>Если в CSV не было координат, объект всё равно создаётся и остаётся доступен в списке. Координаты можно не указывать или добавить позже на карте.</p>
     <form method="post" action="/admin/station">
       <input type="hidden" name="return_to" value="/admin">
       <input name="station_id" placeholder="Код объекта" required>
@@ -244,8 +245,8 @@
         <option value="">Область или регион</option>
         {% for region in regions %}<option value="{{ region }}">{{ region }}</option>{% endfor %}
       </select>
-      <input name="lat" type="number" step="0.000001" placeholder="Широта" required>
-      <input name="lon" type="number" step="0.000001" placeholder="Долгота" required>
+      <input name="lat" type="number" step="0.000001" placeholder="Широта (необязательно)">
+      <input name="lon" type="number" step="0.000001" placeholder="Долгота (необязательно)">
       <select name="object_type" required>
         <option value="">Тип объекта</option>
         <option value="hub">Гидроузел</option>

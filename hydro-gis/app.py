@@ -398,6 +398,92 @@ def reorder_stations_by_flow(con, river):
         )
 
 
+def station_flow_neighbors(con, station_id):
+    station = con.execute(
+        "SELECT downstream_station_id,river FROM stations WHERE station_id=?",
+        (station_id,),
+    ).fetchone()
+    if not station:
+        raise ValueError("Объект не найден.")
+    upstream = con.execute(
+        "SELECT station_id FROM stations WHERE downstream_station_id=? "
+        "ORDER BY sort_order,display_name",
+        (station_id,),
+    ).fetchall()
+    return (
+        upstream[0]["station_id"] if len(upstream) == 1 else "",
+        station["downstream_station_id"] or "",
+    )
+
+
+def detach_station_from_flow(con, station_id):
+    station = con.execute(
+        "SELECT river,downstream_station_id FROM stations WHERE station_id=?",
+        (station_id,),
+    ).fetchone()
+    if station is None:
+        raise ValueError("Объект не найден.")
+    upstream = con.execute(
+        "SELECT station_id,source_stok FROM stations WHERE downstream_station_id=?",
+        (station_id,),
+    ).fetchall()
+    downstream_id = station["downstream_station_id"]
+    for predecessor in upstream:
+        con.execute(
+            "UPDATE stations SET downstream_station_id=? WHERE station_id=?",
+            (downstream_id, predecessor["station_id"]),
+        )
+    con.execute(
+        "UPDATE stations SET downstream_station_id=NULL WHERE station_id=?",
+        (station_id,),
+    )
+    if downstream_id and upstream:
+        source_name = upstream[0]["source_stok"] or station["river"] or ""
+        con.execute(
+            "UPDATE stations SET source_istok=? WHERE station_id=?",
+            (source_name or None, downstream_id),
+        )
+    if station["river"]:
+        reorder_stations_by_flow(con, station["river"])
+    return station["river"]
+
+
+def replace_station_flow_links(con, station_id, upstream_station_id, downstream_station_id):
+    upstream_station_id = upstream_station_id or ""
+    downstream_station_id = downstream_station_id or ""
+    current_upstream, current_downstream = station_flow_neighbors(con, station_id)
+    if (
+        current_upstream == upstream_station_id
+        and current_downstream == downstream_station_id
+    ):
+        return
+    detach_station_from_flow(con, station_id)
+    link_station_on_river(
+        con,
+        station_id,
+        upstream_station_id or None,
+        downstream_station_id or None,
+    )
+
+
+def create_database_backup(prefix="hydro"):
+    backup_path = BACKUP_DIR / (
+        f"{prefix}_{datetime.now():%Y%m%d_%H%M%S_%f}.db"
+    )
+    source = connect_db()
+    destination = sqlite3.connect(backup_path)
+    try:
+        source.backup(destination)
+    except (OSError, sqlite3.Error):
+        destination.close()
+        source.close()
+        backup_path.unlink(missing_ok=True)
+        raise
+    destination.close()
+    source.close()
+    return backup_path
+
+
 def link_station_on_river(con, station_id, upstream_station_id, downstream_station_id):
     if not upstream_station_id and not downstream_station_id:
         return
@@ -947,6 +1033,7 @@ def logout():
 @app.route("/")
 @login_required
 def index():
+    message = request.args.get("message")
     con = connect_db()
     stations = con.execute(
         """
@@ -961,7 +1048,14 @@ def index():
                COALESCE(source_type,'') AS source_type,
                COALESCE(source_note,'') AS source_note,
                COALESCE(tp,'') AS tp,
-               COALESCE(sort_order,0) AS sort_order
+               COALESCE(sort_order,0) AS sort_order,
+               COALESCE((
+                   SELECT upstream.station_id
+                   FROM stations AS upstream
+                   WHERE upstream.downstream_station_id=stations.station_id
+                   ORDER BY upstream.sort_order,upstream.display_name
+                   LIMIT 1
+               ),'') AS upstream_station_id
         FROM stations
         ORDER BY river, sort_order, display_name
         """
@@ -1022,6 +1116,7 @@ def index():
         station_groups=station_groups,
         username=current_user(),
         is_admin=is_admin(),
+        message=message,
         date_min=first_date,
         date_max=last_date,
         range_days=range_days,
@@ -2089,16 +2184,22 @@ def create_station():
     source_note = request.form.get("source_note", "").strip()
     source_istok = request.form.get("source_istok", "").strip()
     source_stok = request.form.get("source_stok", "").strip()
+    upstream_station_id = request.form.get("upstream_station_id", "").strip()
     downstream_station_id = request.form.get("downstream_station_id", "").strip()
     tp = request.form.get("tp", "").strip()
 
-    try:
-        lat_value = float(lat)
-        lon_value = float(lon)
-        if not (-90 <= lat_value <= 90 and -180 <= lon_value <= 180):
-            raise ValueError
-    except ValueError:
-        return "Укажите корректные широту и долготу", 400
+    if bool(lat) != bool(lon):
+        return "Укажите обе координаты или оставьте оба поля пустыми.", 400
+    if lat and lon:
+        try:
+            lat_value = float(lat)
+            lon_value = float(lon)
+            if not (-90 <= lat_value <= 90 and -180 <= lon_value <= 180):
+                raise ValueError
+        except ValueError:
+            return "Укажите корректные широту и долготу", 400
+    else:
+        lat_value = lon_value = None
 
     if not station_id or not display_name or not river:
         return "Укажите идентификатор, название и реку объекта", 400
@@ -2142,6 +2243,20 @@ def create_station():
     if next_station_record and next_station_record["river"] != river:
         con.close()
         return "Следующий объект должен относиться к той же реке.", 400
+    upstream_station_record = (
+        con.execute(
+            "SELECT river FROM stations WHERE station_id=?",
+            (upstream_station_id,),
+        ).fetchone()
+        if upstream_station_id
+        else None
+    )
+    if upstream_station_id and upstream_station_record is None:
+        con.close()
+        return "Предыдущий объект не найден.", 400
+    if upstream_station_record and upstream_station_record["river"] != river:
+        con.close()
+        return "Предыдущий объект должен относиться к той же реке.", 400
     next_id = downstream_station_id
     visited = set()
     while next_id and next_id not in visited:
@@ -2155,11 +2270,9 @@ def create_station():
         ).fetchone()
         next_id = next_station["downstream_station_id"] if next_station else None
     previous = con.execute(
-        "SELECT downstream_station_id,river,source_stok,sort_order "
-        "FROM stations WHERE station_id=?",
+        "SELECT river,sort_order FROM stations WHERE station_id=?",
         (station_id,),
     ).fetchone()
-    previous_downstream = previous["downstream_station_id"] if previous else None
     sort_order = (
         previous["sort_order"]
         if previous and previous["river"] == river
@@ -2170,7 +2283,8 @@ def create_station():
     )
     try:
         with con:
-            ensure_station_river_move(con, station_id, river)
+            if previous:
+                detach_station_from_flow(con, station_id)
             con.execute(
                 """
                 INSERT INTO stations(
@@ -2194,7 +2308,7 @@ def create_station():
                     source_note=excluded.source_note,
                     source_istok=excluded.source_istok,
                     source_stok=excluded.source_stok,
-                    downstream_station_id=excluded.downstream_station_id,
+                    downstream_station_id=NULL,
                     tp=excluded.tp,
                     sort_order=excluded.sort_order
                 """,
@@ -2202,27 +2316,18 @@ def create_station():
                     station_id, display_name, river, lat_value, lon_value, station_id,
                     object_type, river_section, region, sort_order,
                     source_name, source_type, source_note, source_istok, source_stok,
-                    downstream_station_id or None, tp,
+                    None, tp,
                 ),
             )
-            if previous_downstream and previous_downstream != downstream_station_id:
-                previous_source = previous["source_stok"] or previous["river"] or ""
-                con.execute(
-                    """
-                    UPDATE stations SET source_istok=NULL
-                    WHERE station_id=? AND source_istok=?
-                    """,
-                    (previous_downstream, previous_source),
-                )
+            link_station_on_river(
+                con, station_id, upstream_station_id or None, downstream_station_id or None
+            )
             if downstream_station_id:
                 next_source = source_stok or river
                 con.execute(
                     "UPDATE stations SET source_istok=? WHERE station_id=?",
                     (next_source or None, downstream_station_id),
                 )
-            link_station_on_river(
-                con, station_id, None, downstream_station_id or None
-            )
     except ValueError as exc:
         con.close()
         return str(exc), 400
@@ -2230,6 +2335,71 @@ def create_station():
     con.close()
     audit("Справочник объектов", f"Создан/изменён объект {station_id}: {display_name}")
     return redirect("/" if request.form.get("return_to") == "/" else url_for("admin"))
+
+
+@app.route("/admin/station/delete", methods=["POST"])
+@login_required
+def delete_station():
+    if not is_admin():
+        return "Доступ запрещён", 403
+    station_id = request.form.get("station_id", "").strip()
+    if not station_id:
+        return "Не выбран объект для удаления.", 400
+    con = connect_db()
+    station = con.execute(
+        "SELECT display_name,river FROM stations WHERE station_id=?",
+        (station_id,),
+    ).fetchone()
+    if station is None:
+        con.close()
+        return "Объект не найден.", 404
+    backup_path = None
+    try:
+        backup_path = create_database_backup("hydro_before_station_delete")
+        with con:
+            observation_count = con.execute(
+                "SELECT COUNT(*) FROM observations WHERE station=?",
+                (station_id,),
+            ).fetchone()[0]
+            detach_station_from_flow(con, station_id)
+            for table in ("import_files", "import_log"):
+                exists = con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                    (table,),
+                ).fetchone()
+                if exists and "station_id" in {
+                    row["name"] for row in con.execute(f"PRAGMA table_info({table})")
+                }:
+                    con.execute(
+                        f"UPDATE {table} SET station_id=NULL WHERE station_id=?",
+                        (station_id,),
+                    )
+            con.execute("DELETE FROM observations WHERE station=?", (station_id,))
+            con.execute("DELETE FROM stations WHERE station_id=?", (station_id,))
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        con.close()
+        app.logger.exception("Could not delete station %s", station_id)
+        return (
+            f"Не удалось удалить объект. Резервная копия: "
+            f"{backup_path.name if backup_path else 'не создана'}. "
+            f"Причина: {exc}",
+            500,
+        )
+    con.close()
+    audit(
+        "Удаление объекта",
+        f"{station_id}: {station['display_name']}; удалено наблюдений: "
+        f"{observation_count}; резервная копия: {backup_path.name}",
+    )
+    return redirect(
+        url_for(
+            "index",
+            message=(
+                f"Точка «{station['display_name']}» удалена вместе с "
+                f"{observation_count} наблюдениями. Резервная копия сохранена."
+            ),
+        )
+    )
 
 
 @app.route("/admin/password", methods=["POST"])

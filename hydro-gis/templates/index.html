@@ -26,6 +26,8 @@
     .user-links { white-space:nowrap; }
     .user-links a { color:white; text-decoration:none; margin-left:14px; }
     main { height:calc(100vh - 58px); display:grid; grid-template-columns:280px 1fr; }
+    .page-notice { margin:0 0 12px; padding:10px 12px; border:1px solid #b9ddc9;
+      border-radius:8px; background:#f0faf4; color:#17633d; font-size:13px; }
     aside { background:white; padding:16px; overflow:auto; border-right:1px solid #d9e3ed; }
     aside select,aside input,aside button { width:100%; box-sizing:border-box; padding:9px;
       margin:5px 0 10px; border:1px solid #ccd8e5; border-radius:8px; }
@@ -154,6 +156,8 @@
     .editor-panel button { margin:10px 8px 0 0; padding:9px 12px; border:1px solid #cbd8e5;
       border-radius:7px; background:#edf4fa; color:#1769aa; cursor:pointer; }
     .editor-panel .editor-save { background:#1769aa; color:white; }
+    .editor-actions { display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px; }
+    .editor-panel .editor-delete { border-color:#efc5c2; background:#fff4f2; color:#a83232; }
     .editor-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 10px; }
     .editor-note { color:#63788d; font-size:12px; line-height:1.45; }
     .station-context-menu { position:fixed; z-index:100; min-width:220px; padding:5px;
@@ -263,11 +267,12 @@
   </header>
   <main>
     <aside>
+      {% if message %}<p class="page-notice" role="status">{{ message }}</p>{% endif %}
       <label>Поиск объекта</label>
       <input id="search" placeholder="Название">
       <h3>Объекты</h3>
       <small>Список сгруппирован по рекам. Статус показывает, загружены ли наблюдения.
-        {% if is_admin %}Нажмите объект правой кнопкой для редактирования карточки.{% else %}Карточку объекта изменяет администратор.{% endif %}</small>
+        {% if is_admin %}Нажмите объект правой кнопкой для редактирования, переноса или удаления.{% else %}Карточку объекта изменяет администратор.{% endif %}</small>
       <div id="stations">
         {% for group_name, group_stations in station_groups.items() %}
         <section class="station-group">
@@ -280,7 +285,7 @@
                data-region="{{ s.region }}" data-lat="{{ s.lat if s.lat is not none else '' }}"
                data-lon="{{ s.lon if s.lon is not none else '' }}"
                data-source-istok="{{ s.source_istok }}" data-source-stok="{{ s.source_stok }}"
-               data-downstream="{{ s.downstream_station_id }}" data-tp="{{ s.tp }}"
+               data-upstream="{{ s.upstream_station_id }}" data-downstream="{{ s.downstream_station_id }}" data-tp="{{ s.tp }}"
                data-source-name="{{ s.source_name }}" data-source-type="{{ s.source_type }}"
                data-source-note="{{ s.source_note }}">
             <span class="station-name">{{ s.display_name }}</span>
@@ -362,8 +367,8 @@
             {% for region in regions %}<option value="{{ region }}">{{ region }}</option>{% endfor %}
           </select>
         </label>
-        <label>Широта<input name="lat" id="editLatitude" type="number" step="any" required></label>
-        <label>Долгота<input name="lon" id="editLongitude" type="number" step="any" required></label>
+        <label>Широта<input name="lat" id="editLatitude" type="number" step="any"></label>
+        <label>Долгота<input name="lon" id="editLongitude" type="number" step="any"></label>
       </div>
       <button id="editPickLocation" type="button">Указать место кликом на карте</button>
       <p id="pickedCoordinates" class="editor-note">Выбор места покажет широту и долготу в полях выше.</p>
@@ -378,16 +383,28 @@
         <select name="downstream_station_id" id="editDownstream">
           <option value="">Не указан</option>
           {% for item in all_stations %}
-          <option value="{{ item.station_id }}">{{ item.display_name }}</option>
+          <option value="{{ item.station_id }}" data-river="{{ item.river or '' }}">{{ item.display_name }} · {{ item.river or "Река не указана" }}</option>
           {% endfor %}
         </select>
       </label>
-      <p class="editor-note">Если выбран следующий объект, его поле «Исток» будет автоматически заполнено значением «Сток», а если оно пустое — названием реки.</p>
+      <label>Предыдущий объект — выше по течению
+        <select name="upstream_station_id" id="editUpstream">
+          <option value="">Не указан</option>
+          {% for item in all_stations %}
+          <option value="{{ item.station_id }}" data-river="{{ item.river or '' }}">{{ item.display_name }} · {{ item.river or "Река не указана" }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <p class="editor-note">Координаты можно изменить или очистить. При переносе на другую реку старые связи аккуратно снимаются; соседей на новой реке можно выбрать здесь.</p>
       <label>ТП<input name="tp" id="editTp"></label>
       <label>Источник данных<input name="source_name" id="editSourceName"></label>
       <label>Тип источника<input name="source_type" id="editSourceType"></label>
       <label>Примечание<input name="source_note" id="editSourceNote"></label>
-      <button class="editor-save" type="submit">Сохранить изменения</button>
+      <div class="editor-actions">
+        <button class="editor-save" type="submit">Сохранить изменения</button>
+        <button class="editor-delete" type="submit" formaction="/admin/station/delete"
+                formmethod="post" id="deleteStationButton">Удалить точку</button>
+      </div>
     </form>
   </div>
   {% endif %}
@@ -696,13 +713,31 @@
       source_istok: document.getElementById("editSourceIstok"),
       source_stok: document.getElementById("editSourceStok"),
       downstream_station_id: document.getElementById("editDownstream"),
+      upstream_station_id: document.getElementById("editUpstream"),
       tp: document.getElementById("editTp"),
       source_name: document.getElementById("editSourceName"),
       source_type: document.getElementById("editSourceType"),
       source_note: document.getElementById("editSourceNote")
     };
     let locationPickTarget = null;
+    let editingStation = null;
+    function filterRiverNeighbors() {
+      if (!editingStation) return;
+      const river = editorFields.river.value.trim().toLocaleLowerCase().replace(/ё/g, "е");
+      [editorFields.upstream_station_id, editorFields.downstream_station_id]
+        .forEach(function(select) {
+          Array.from(select.options).forEach(function(option) {
+            if (!option.value) return;
+            const sameRiver = (option.dataset.river || "")
+              .trim().toLocaleLowerCase().replace(/ё/g, "е") === river;
+            option.disabled = option.value === editingStation.dataset.id || !sameRiver;
+            option.hidden = option.disabled;
+            if (option.disabled && option.selected) select.value = "";
+          });
+        });
+    }
     function openStationEditor(station) {
+      editingStation = station;
       editorFields.station_id.value = station.dataset.id;
       editorFields.display_name.value = station.dataset.name;
       editorFields.river.value = station.dataset.river;
@@ -714,13 +749,12 @@
       editorFields.source_istok.value = station.dataset.sourceIstok || "";
       editorFields.source_stok.value = station.dataset.sourceStok || "";
       editorFields.downstream_station_id.value = station.dataset.downstream || "";
+      editorFields.upstream_station_id.value = station.dataset.upstream || "";
       editorFields.tp.value = station.dataset.tp || "";
       editorFields.source_name.value = station.dataset.sourceName || "";
       editorFields.source_type.value = station.dataset.sourceType || "";
       editorFields.source_note.value = station.dataset.sourceNote || "";
-      Array.from(editorFields.downstream_station_id.options).forEach(function(option) {
-        option.disabled = option.value === station.dataset.id;
-      });
+      filterRiverNeighbors();
       document.getElementById("stationEditorTitle").textContent =
         "Объект: " + station.dataset.name;
       stationEditor.classList.add("open");
@@ -729,8 +763,16 @@
       closeStationContextMenu();
       if (contextStation) openStationEditor(contextStation);
     });
+    editorFields.river.addEventListener("input", filterRiverNeighbors);
     document.getElementById("stationEditorClose").addEventListener("click", function() {
       stationEditor.classList.remove("open");
+    });
+    document.getElementById("deleteStationButton").addEventListener("click", function(event) {
+      const name = editorFields.display_name.value;
+      if (!window.confirm(
+        "Удалить точку «" + name + "» и все её наблюдения? " +
+        "Перед удалением будет создана резервная копия базы."
+      )) event.preventDefault();
     });
     document.getElementById("editPickLocation").addEventListener("click", function() {
       locationPickTarget = "station";
@@ -778,7 +820,8 @@
         const station = Array.from(stations).find(
           el => el.dataset.id === editorFields.station_id.value
         );
-        if (station) openStationEditor(station);
+        editingStation = station || editingStation;
+        stationEditor.classList.add("open");
         editorFields.lat.value = event.data.lat.toFixed(6);
         editorFields.lon.value = event.data.lon.toFixed(6);
         document.getElementById("pickedCoordinates").textContent =
