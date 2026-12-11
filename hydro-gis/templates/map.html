@@ -258,11 +258,11 @@
         }
         const riverGroups = new Map();
         const visibleRiverKeys = new Set(
-          stationRivers.map(name => name.toLocaleLowerCase().replaceAll("ё", "е"))
+          stationRivers.map(name => name.toLocaleLowerCase().replace(/ё/g, "е"))
         );
         const riverNames = [...new Set(data.features.map(feature => feature.properties.river))]
           .filter(name => name && visibleRiverKeys.has(
-            name.toLocaleLowerCase().replaceAll("ё", "е")
+            name.toLocaleLowerCase().replace(/ё/g, "е")
           ))
           .sort((a, b) => a.localeCompare(b, "ru"));
         riverNames.forEach(name => riverGroups.set(name, L.layerGroup()));

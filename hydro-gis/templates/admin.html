@@ -152,12 +152,12 @@
         const upstreamSelect = document.getElementById("sharedUpstream");
         const downstreamSelect = document.getElementById("sharedDownstream");
         function updateRiverNeighbors() {
-          const river = riverInput.value.trim().toLocaleLowerCase().replaceAll("ё", "е");
+          const river = riverInput.value.trim().toLocaleLowerCase().replace(/ё/g, "е");
           [upstreamSelect, downstreamSelect].forEach(select => {
             for (const option of select.options) {
               if (!option.value) continue;
               const sameRiver = option.dataset.river.trim().toLocaleLowerCase()
-                .replaceAll("ё", "е") === river;
+                .replace(/ё/g, "е") === river;
               option.hidden = !sameRiver || option.value === stationSelect.value;
               option.disabled = option.hidden;
               if (option.selected && option.disabled) select.value = "";
