@@ -1150,13 +1150,6 @@ def map_page():
         GROUP BY station,parameter
         """
     ).fetchall()
-    station_rivers = [
-        row["river"]
-        for row in con.execute(
-            "SELECT DISTINCT river FROM stations WHERE river IS NOT NULL AND river!='' "
-            "ORDER BY river COLLATE NOCASE"
-        )
-    ]
     con.close()
     station_measurements = {}
     for row in measurement_rows:
@@ -1187,7 +1180,6 @@ def map_page():
     return render_template(
         "map.html",
         stations=visible_rows,
-        station_rivers=station_rivers,
         selected_station=station_id,
         center=center,
         pick_mode=pick_mode,

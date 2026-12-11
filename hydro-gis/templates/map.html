@@ -35,8 +35,6 @@
       padding:4px 6px; border-radius:7px; cursor:pointer; }
     .hydro-layer-row:hover { background:#f3f7fa; }
     .hydro-layer-row input { width:15px; height:15px; margin:0; accent-color:#1769aa; }
-    .hydro-layer-swatch { width:12px; height:12px; flex:0 0 12px;
-      border:2px solid currentColor; border-radius:50%; box-sizing:border-box; }
     .hydro-layer-label { overflow:hidden; color:#30495f; text-overflow:ellipsis; white-space:nowrap; }
     .hydro-river-search { box-sizing:border-box; width:100%; margin:0 0 7px; padding:7px 8px;
       border:1px solid #d5e0e9; border-radius:7px; font:12px Segoe UI,Arial,sans-serif; }
@@ -96,7 +94,6 @@
       throw new Error("Local Leaflet assets failed to load");
     }
     const stations = {{ stations|tojson }};
-    const stationRivers = {{ station_rivers|tojson }};
     const selectedStation = {{ selected_station|tojson }};
     const pickMode = {{ pick_mode|tojson }};
     const canEdit = {{ can_edit|tojson }};
@@ -146,6 +143,8 @@
     let layerPanel;
     let regionToggleList;
     let riverLayerList;
+    let riverSearch;
+    let riverEmpty;
     layerControl.onAdd = function() {
       const container = L.DomUtil.create("div", "hydro-layer-control");
       const toggle = L.DomUtil.create("button", "hydro-layer-toggle", container);
@@ -168,17 +167,19 @@
       const riverSection = L.DomUtil.create("div", "hydro-layer-section", layerPanel);
       const riverTitle = L.DomUtil.create("span", "hydro-layer-section-title", riverSection);
       riverTitle.textContent = "Реки";
-      const riverSearch = L.DomUtil.create("input", "hydro-river-search", riverSection);
+      riverSearch = L.DomUtil.create("input", "hydro-river-search", riverSection);
       riverSearch.type = "search";
       riverSearch.placeholder = "Найти реку";
       riverSearch.setAttribute("aria-label", "Найти реку в слоях карты");
       riverLayerList = L.DomUtil.create("div", "", riverSection);
-      riverSearch.addEventListener("input", () => {
-        const query = riverSearch.value.trim().toLocaleLowerCase();
-        for (const row of riverLayerList.children) {
-          row.hidden = !row.textContent.toLocaleLowerCase().includes(query);
-        }
-      });
+      riverEmpty = L.DomUtil.create(
+        "p",
+        "hydro-layer-section-title hydro-river-empty",
+        riverLayerList
+      );
+      riverEmpty.textContent = "Реки не найдены";
+      riverEmpty.hidden = true;
+      riverSearch.addEventListener("input", filterRiverLayers);
       toggle.addEventListener("click", () => {
         const open = container.classList.toggle("open");
         toggle.setAttribute("aria-expanded", String(open));
@@ -188,14 +189,28 @@
       return container;
     };
     layerControl.addTo(map);
-    function addLayerToggle(list, label, color, checked, onChange) {
+    function normalizeLayerName(value) {
+      return value.trim().toLocaleLowerCase("ru").replace(/ё/g, "е");
+    }
+    function filterRiverLayers() {
+      const query = normalizeLayerName(
+        riverSearch.value
+      );
+      let matches = 0;
+      for (const row of riverLayerList.children) {
+        const match = normalizeLayerName(row.dataset.layerName).includes(query);
+        row.hidden = !match;
+        row.style.display = match ? "" : "none";
+        if (match) matches += 1;
+      }
+      riverEmpty.hidden = matches > 0;
+    }
+    function addLayerToggle(list, label, checked, onChange) {
       const row = L.DomUtil.create("label", "hydro-layer-row", list);
+      row.dataset.layerName = label;
       const input = L.DomUtil.create("input", "", row);
       input.type = "checkbox";
       input.checked = checked;
-      const swatch = L.DomUtil.create("span", "hydro-layer-swatch", row);
-      swatch.style.color = color;
-      swatch.style.backgroundColor = color;
       const text = L.DomUtil.create("span", "hydro-layer-label", row);
       text.textContent = label;
       input.addEventListener("change", () => onChange(input.checked));
@@ -234,7 +249,6 @@
         addLayerToggle(
           regionToggleList,
           "Границы субъектов РФ",
-          "#7188a0",
           false,
           checked => checked ? regionsLayer.addTo(map) : map.removeLayer(regionsLayer)
         );
@@ -257,13 +271,8 @@
           throw new Error("Ответ сервера не является GeoJSON FeatureCollection");
         }
         const riverGroups = new Map();
-        const visibleRiverKeys = new Set(
-          stationRivers.map(name => name.toLocaleLowerCase().replace(/ё/g, "е"))
-        );
         const riverNames = [...new Set(data.features.map(feature => feature.properties.river))]
-          .filter(name => name && visibleRiverKeys.has(
-            name.toLocaleLowerCase().replace(/ё/g, "е")
-          ))
+          .filter(name => name)
           .sort((a, b) => a.localeCompare(b, "ru"));
         riverNames.forEach(name => riverGroups.set(name, L.layerGroup()));
         data.features.forEach(feature => {
@@ -291,19 +300,14 @@
           if (name === "Волга") group.addTo(map);
         });
         riverGroups.forEach((group, name) => {
-          let hash = 0;
-          for (const character of name) hash = (hash * 31 + character.charCodeAt(0)) | 0;
-          const color = name === "Волга"
-            ? "#1769aa"
-            : "hsl(" + (Math.abs(hash) % 360) + " 68% 42%)";
           addLayerToggle(
             riverLayerList,
             name,
-            color,
             map.hasLayer(group),
             checked => checked ? group.addTo(map) : map.removeLayer(group)
           );
         });
+        filterRiverLayers();
         if (data.warning) {
           riverStatus.textContent = data.warning;
           riverStatus.hidden = false;
