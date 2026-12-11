@@ -224,15 +224,44 @@
 
     <h3>Перенос данных между экземплярами</h3>
     <p>Сжатый пакет содержит объекты, справочник показателей, наблюдения и
-      добавленные линии рек. Пароли, ключи доступа и журналы в него не включаются.
-      Импорт объединяет данные:
-      совпадающие записи наблюдений обновляются, остальные остаются на месте.</p>
+      добавленные линии рек. Пароли, учётные записи и журналы в пакет не включаются.
+      «Объединить» обновит совпадающие записи и сохранит только локальные данные,
+      которых нет в пакете. «Точная копия» заменит точки, наблюдения и пользовательские
+      линии рек на содержимое пакета; учётные записи и история действий останутся
+      локальными.</p>
     <p><a href="/admin/data-export">Скачать переносимый пакет HydroGIS (.json.gz)</a></p>
     <form method="post" action="/admin/data-import" enctype="multipart/form-data">
       <label for="bundleFile">Импортировать пакет HydroGIS (.json или .json.gz)</label>
       <input id="bundleFile" name="bundle" type="file" accept=".json,.gz,application/json,application/gzip" required>
+      <label for="bundleMode">Режим импорта</label>
+      <select id="bundleMode" name="mode">
+        <option value="merge">Объединить (ничего не удалять)</option>
+        <option value="replace">Точная копия (заменить данные на этом ПК)</option>
+      </select>
+      <p id="replaceWarning" class="error" hidden>
+        Точная копия удалит локальные точки и наблюдения, которых нет в пакете.
+        Перед заменой будет создана резервная копия базы и пользовательских линий рек.
+        Учётные записи и журналы на этом компьютере сохранятся.
+      </p>
+      <label id="replaceConfirmLabel" hidden>
+        <input id="confirmReplace" type="checkbox" name="confirm_replace" value="yes">
+        Я понимаю, что локальные данные будут заменены содержимым пакета
+      </label>
       <button type="submit">Импортировать пакет</button>
     </form>
+    <script>
+      const bundleMode = document.getElementById("bundleMode");
+      const replaceWarning = document.getElementById("replaceWarning");
+      const replaceConfirmLabel = document.getElementById("replaceConfirmLabel");
+      const confirmReplace = document.getElementById("confirmReplace");
+      bundleMode.addEventListener("change", function() {
+        const replacing = bundleMode.value === "replace";
+        replaceWarning.hidden = !replacing;
+        replaceConfirmLabel.hidden = !replacing;
+        confirmReplace.required = replacing;
+        if (!replacing) confirmReplace.checked = false;
+      });
+    </script>
 
     <h3>Добавить объект вручную</h3>
     <p>Если в CSV не было координат, объект всё равно создаётся и остаётся доступен в списке. Координаты можно не указывать или добавить позже на карте.</p>

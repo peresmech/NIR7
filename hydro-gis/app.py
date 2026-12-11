@@ -1698,6 +1698,11 @@ def export_data_bundle():
 def import_data_bundle():
     if not is_admin():
         return "Доступ запрещён", 403
+    import_mode = request.form.get("mode", "merge")
+    if import_mode not in ("merge", "replace"):
+        return "Неизвестный режим импорта пакета.", 400
+    if import_mode == "replace" and request.form.get("confirm_replace") != "yes":
+        return "Для точной копии подтвердите замену данных на этом компьютере.", 400
     uploaded = request.files.get("bundle")
     if uploaded is None or not uploaded.filename:
         return "Выберите файл экспорта HydroGIS.", 400
@@ -1840,9 +1845,38 @@ def import_data_bundle():
             )
         )
 
+    backup_path = None
+    network_backup_path = None
+    if import_mode == "replace":
+        try:
+            backup_path = create_database_backup("hydro_before_bundle_replace")
+            if USER_RIVER_NETWORK_PATH.is_file():
+                network_backup_path = BACKUP_DIR / (
+                    f"{backup_path.stem}.geojson"
+                )
+                shutil.copy2(USER_RIVER_NETWORK_PATH, network_backup_path)
+        except (OSError, sqlite3.Error) as exc:
+            app.logger.exception("Could not back up data before exact bundle import")
+            return f"Не удалось создать резервную копию; импорт отменён: {exc}", 500
+
     con = connect_db()
+    network_replaced = False
     try:
         with con:
+            if import_mode == "replace":
+                for table in ("import_files", "import_log"):
+                    exists = con.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                        (table,),
+                    ).fetchone()
+                    if exists and "station_id" in {
+                        row["name"] for row in con.execute(f"PRAGMA table_info({table})")
+                    }:
+                        con.execute(
+                            f"UPDATE {table} SET station_id=NULL WHERE station_id IS NOT NULL"
+                        )
+                con.execute("DELETE FROM observations")
+                con.execute("DELETE FROM stations")
             con.executemany(
                 """
                 INSERT INTO stations(
@@ -1880,13 +1914,50 @@ def import_data_bundle():
                 """,
                 normalized_observations,
             )
-    except sqlite3.Error as exc:
+            if import_mode == "replace":
+                if river_network:
+                    temporary_path = USER_RIVER_NETWORK_PATH.with_suffix(
+                        ".geojson.tmp"
+                    )
+                    try:
+                        temporary_path.write_text(
+                            json.dumps(
+                                river_network,
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                            ),
+                            encoding="utf-8",
+                        )
+                        os.replace(temporary_path, USER_RIVER_NETWORK_PATH)
+                    finally:
+                        temporary_path.unlink(missing_ok=True)
+                else:
+                    USER_RIVER_NETWORK_PATH.unlink(missing_ok=True)
+                network_replaced = True
+    except (OSError, sqlite3.Error) as exc:
         con.rollback()
+        if import_mode == "replace" and network_replaced:
+            try:
+                if network_backup_path:
+                    shutil.copy2(network_backup_path, USER_RIVER_NETWORK_PATH)
+                else:
+                    USER_RIVER_NETWORK_PATH.unlink(missing_ok=True)
+            except OSError:
+                app.logger.exception("Could not restore river network after failed import")
         app.logger.exception("HydroGIS bundle import failed")
+        if import_mode == "replace":
+            backup_note = f" Резервная копия базы: {backup_path.name}."
+            if network_backup_path:
+                backup_note += f" Копия линий рек: {network_backup_path.name}."
+            return (
+                "Не удалось применить точную копию; изменения базы отменены: "
+                f"{exc}.{backup_note}",
+                500,
+            )
         return f"Не удалось импортировать пакет; изменения отменены: {exc}", 400
     finally:
         con.close()
-    if river_network:
+    if import_mode == "merge" and river_network:
         try:
             merge_user_river_network(river_network)
         except OSError as exc:
@@ -1897,15 +1968,21 @@ def import_data_bundle():
                 500,
             )
     audit(
-        "Импорт данных",
+        "Точная копия данных" if import_mode == "replace" else "Объединение данных",
         f"Объекты: {len(normalized_stations)}, наблюдения: {len(normalized_observations)}, "
-        f"линий рек: {len(river_network['features']) if river_network else 0}",
+        f"линий рек: {len(river_network['features']) if river_network else 0}"
+        + (f", резервная копия: {backup_path.name}" if backup_path else ""),
+    )
+    mode_message = (
+        "Точная копия применена"
+        if import_mode == "replace"
+        else "Пакет объединён с локальными данными"
     )
     return redirect(
         url_for(
             "admin",
             message=(
-                f"Пакет импортирован: объектов {len(normalized_stations)}, "
+                f"{mode_message}: объектов {len(normalized_stations)}, "
                 f"наблюдений {len(normalized_observations)}."
             ),
         )
