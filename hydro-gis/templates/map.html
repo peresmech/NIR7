@@ -55,9 +55,11 @@
       border:1px solid #d6a5a5; border-radius:6px; color:#8d2828;
       font:12px Segoe UI,Arial,sans-serif; box-shadow:0 2px 8px #0002; }
     #basemapStatus { position:absolute; z-index:600; top:12px; left:50%;
-      transform:translateX(-50%); }
-    #regionStatus { position:absolute; z-index:600; top:12px; left:12px; }
-    #riverStatus { position:absolute; z-index:600; top:50px; left:12px; }
+      transform:translateX(-50%); pointer-events:none; }
+    #regionStatus { position:absolute; z-index:600; top:12px; left:52px;
+      pointer-events:none; }
+    #riverStatus { position:absolute; z-index:600; top:50px; left:52px;
+      pointer-events:none; }
     #mapStatus { position:absolute; z-index:600; left:50%; top:50%; transform:translate(-50%,-50%);
       max-width:390px; padding:14px 18px; border:1px solid #b9c9d3; border-radius:9px;
       background:#fffffff5; color:#30495a; box-shadow:0 3px 14px #18324a2b;
@@ -100,11 +102,17 @@
     const canEdit = {{ can_edit|tojson }};
     const map = L.map("map", {
       zoomControl:true,
-      attributionControl:false
+      attributionControl:false,
+      minZoom:3,
+      maxBounds:[[-85,-180],[85,180]],
+      maxBoundsViscosity:1
     }).setView({{ center|tojson }}, 5);
     window.hydroInvalidateSize = () => map.invalidateSize();
     const basemap = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
       maxZoom:19,
+      minZoom:3,
+      noWrap:true,
+      bounds:L.latLngBounds([[-85,-180],[85,180]]),
       attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>'
     });
     let basemapRequestFailed = false;
@@ -237,10 +245,17 @@
       });
     fetch("/resources/network_edges.geojson")
       .then(response => {
-        if (!response.ok) throw new Error("HTTP " + response.status);
+        if (!response.ok) {
+          return response.json().catch(() => ({})).then(body => {
+            throw new Error(body.detail || body.error || "HTTP " + response.status);
+          });
+        }
         return response.json();
       })
       .then(data => {
+        if (!data || data.type !== "FeatureCollection" || !Array.isArray(data.features)) {
+          throw new Error("Ответ сервера не является GeoJSON FeatureCollection");
+        }
         const riverGroups = new Map();
         const visibleRiverKeys = new Set(
           stationRivers.map(name => name.toLocaleLowerCase().replaceAll("ё", "е"))
@@ -289,9 +304,14 @@
             checked => checked ? group.addTo(map) : map.removeLayer(group)
           );
         });
+        if (data.warning) {
+          riverStatus.textContent = data.warning;
+          riverStatus.hidden = false;
+        }
       })
       .catch(error => {
         console.error("Не удалось загрузить русловую сеть", error);
+        riverStatus.textContent = "Не удалось загрузить локальную сеть рек: " + error.message;
         riverStatus.hidden = false;
       });
     const bounds = L.latLngBounds([]);

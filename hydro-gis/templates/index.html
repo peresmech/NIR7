@@ -212,20 +212,31 @@
               <h2 id="compareTitle">Сравнение объектов</h2>
               <button id="compareClose" type="button">Закрыть</button>
             </div>
-            <p>Выберите минимум два объекта. Два гидроузла с данными по расходу уже отмечены.</p>
+            <p>Можно сравнить один показатель у нескольких объектов или верхний и нижний бьеф одного гидроузла.</p>
             <form id="compareForm" action="/compare" method="get">
-              <label for="compareParameter">Показатель</label>
+              <label for="compareMode">Что сравниваем</label>
+              <select id="compareMode" name="comparison">
+                <option value="objects">Один показатель у разных объектов</option>
+                <option value="indicators">Верхний и нижний бьеф одного гидроузла</option>
+              </select>
+              <label id="compareParameterLabel" for="compareParameter">Показатель</label>
               <select id="compareParameter" name="parameter">
                 <option value="discharge">Расход воды, м³/с</option>
                 <option value="level_upper">Уровень верхнего бьефа, м</option>
                 <option value="level_lower">Уровень нижнего бьефа, м</option>
                 <option value="level">Уровень воды, м</option>
               </select>
+              <div id="compareIndicators" hidden>
+                <span>Сравниваемые уровни (оба измеряются в метрах)</span>
+                <label><input class="indicator-check" type="checkbox" name="indicator" value="level_upper" checked> Верхний бьеф</label>
+                <label><input class="indicator-check" type="checkbox" name="indicator" value="level_lower" checked> Нижний бьеф</label>
+              </div>
               <label for="compareSeries">Тип данных</label>
               <select id="compareSeries" name="series_type">
                 <option value="observed">Фактические наблюдения</option>
                 <option value="forecast">Прогноз</option>
               </select>
+              <small id="compareSeriesHelp">Прогноз — отдельный ряд из прогнозных столбцов CSV, если такие данные есть.</small>
               <div class="compare-dates">
                 <label for="compareFrom">С даты
                   <input id="compareFrom" name="from" type="date" min="{{ date_min }}" max="{{ date_max }}" value="{{ date_min }}">
@@ -238,7 +249,7 @@
               <input id="compareSearch" type="search" placeholder="Начните вводить название или реку">
               <div id="compareStationList">
                 {% for s in stations %}
-                <label class="compare-station" data-name="{{ s.display_name|lower }}"
+                <label class="compare-station" data-type="{{ s.object_type or 'hub' }}" data-name="{{ s.display_name|lower }}"
                        data-river="{{ (s.river or 'Река не указана')|lower }}">
                   <input class="compare-check" type="checkbox" name="station" value="{{ s.station_id }}"
                     {% if s.station_id in comparison_defaults[:2] %}checked{% endif %}>
@@ -596,18 +607,64 @@
     });
     const compareDialog = document.getElementById("compareDialog");
     const compareChecks = document.querySelectorAll(".compare-check");
+    const indicatorChecks = document.querySelectorAll(".indicator-check");
+    const compareMode = document.getElementById("compareMode");
     function selectedForAnalysis() {
       return Array.from(document.querySelectorAll(".compare-check:checked"))
         .map(input => input.value);
     }
     function updateCompareCount() {
       const count = selectedForAnalysis().length;
-      document.getElementById("compareCount").textContent = "Выбрано: " + count;
-      document.getElementById("compareButton").disabled = count < 2;
-      document.getElementById("annualButton").disabled = count < 2;
-      document.getElementById("exportButton").disabled = count < 1;
+      const indicatorMode = compareMode.value === "indicators";
+      const indicatorCount = Array.from(indicatorChecks).filter(input => input.checked).length;
+      const valid = indicatorMode ? count === 1 && indicatorCount === 2 : count >= 2;
+      document.getElementById("compareCount").textContent = indicatorMode
+        ? "Гидроузлов: " + count + " · уровней: " + indicatorCount
+        : "Выбрано объектов: " + count;
+      document.getElementById("compareButton").disabled = !valid;
+      document.getElementById("annualButton").disabled = !valid;
+      document.getElementById("exportButton").disabled = !valid;
     }
-    compareChecks.forEach(input => input.addEventListener("change", updateCompareCount));
+    function updateComparisonMode() {
+      const indicatorMode = compareMode.value === "indicators";
+      document.getElementById("compareParameterLabel").hidden = indicatorMode;
+      document.getElementById("compareParameter").hidden = indicatorMode;
+      document.getElementById("compareIndicators").hidden = !indicatorMode;
+      document.getElementById("compareSearch").placeholder = indicatorMode
+        ? "Найдите гидроузел"
+        : "Начните вводить название или реку";
+      if (indicatorMode) {
+        const selected = Array.from(document.querySelectorAll(".compare-check:checked"))
+          .find(input => input.closest(".compare-station").dataset.type === "hub");
+        compareChecks.forEach(input => {
+          input.checked = input === selected;
+        });
+        if (!selected) {
+          const firstHub = Array.from(compareChecks)
+            .find(input => input.closest(".compare-station").dataset.type === "hub");
+          if (firstHub) firstHub.checked = true;
+        }
+      }
+      updateCompareStationVisibility();
+      updateCompareCount();
+    }
+    function updateCompareStationVisibility() {
+      const query = document.getElementById("compareSearch").value.trim()
+        .toLocaleLowerCase("ru");
+      document.querySelectorAll(".compare-station").forEach(function(item) {
+        const wrongType = compareMode.value === "indicators" && item.dataset.type !== "hub";
+        const doesNotMatch = !(`${item.dataset.name} ${item.dataset.river}`).includes(query);
+        item.hidden = wrongType || doesNotMatch;
+      });
+    }
+    compareChecks.forEach(input => input.addEventListener("change", function() {
+      if (compareMode.value === "indicators" && input.checked) {
+        compareChecks.forEach(other => { if (other !== input) other.checked = false; });
+      }
+      updateCompareCount();
+    }));
+    indicatorChecks.forEach(input => input.addEventListener("change", updateCompareCount));
+    compareMode.addEventListener("change", updateComparisonMode);
     updateCompareCount();
     function closeCompareDialog() {
       compareDialog.open = false;
@@ -617,16 +674,20 @@
       if (event.target === this) closeCompareDialog();
     });
     document.getElementById("compareSearch").addEventListener("input", function() {
-      const query = this.value.trim().toLocaleLowerCase("ru");
-      document.querySelectorAll(".compare-station").forEach(function(item) {
-        item.hidden = !(`${item.dataset.name} ${item.dataset.river}`).includes(query);
-      });
+      updateCompareStationVisibility();
     });
     function comparisonUrl(mode) {
       const stationIds = selectedForAnalysis();
-      if (stationIds.length < 2) {
+      const indicatorMode = compareMode.value === "indicators";
+      const selectedIndicators = Array.from(indicatorChecks)
+        .filter(input => input.checked)
+        .map(input => input.value);
+      if ((!indicatorMode && stationIds.length < 2) ||
+          (indicatorMode && (stationIds.length !== 1 || selectedIndicators.length !== 2))) {
         const error = document.getElementById("compareError");
-        error.textContent = "Для сравнения отметьте минимум два объекта.";
+        error.textContent = indicatorMode
+          ? "Выберите один гидроузел и оба уровня."
+          : "Для сравнения отметьте минимум два объекта.";
         error.classList.add("visible");
         return null;
       }
@@ -641,14 +702,18 @@
       document.getElementById("dateFrom").value = dateFrom;
       document.getElementById("dateTo").value = dateTo;
       updateDateFields();
-      const params = new URLSearchParams({
-        stations: stationIds.join(","),
-        parameter: document.getElementById("compareParameter").value,
-        series_type: document.getElementById("compareSeries").value,
-        mode: mode,
-        from: dateFrom,
-        to: dateTo
-      });
+      const params = new URLSearchParams();
+      params.set("stations", stationIds.join(","));
+      params.set("comparison", compareMode.value);
+      if (indicatorMode) {
+        selectedIndicators.forEach(parameter => params.append("indicator", parameter));
+      } else {
+        params.set("parameter", document.getElementById("compareParameter").value);
+      }
+      params.set("series_type", document.getElementById("compareSeries").value);
+      params.set("mode", mode);
+      params.set("from", dateFrom);
+      params.set("to", dateTo);
       return "/compare?" + params.toString();
     }
     function showComparison(mode, title) {

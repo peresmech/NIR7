@@ -215,10 +215,15 @@ app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 def inject_regions():
     river_names = set(RIVER_NAMES)
     if USER_RIVER_NETWORK_PATH.is_file():
-        river_names.update(
-            feature["properties"]["river"]
-            for feature in load_river_network(USER_RIVER_NETWORK_PATH)["features"]
-        )
+        try:
+            river_names.update(
+                feature["properties"]["river"]
+                for feature in normalize_river_network(
+                    load_river_network(USER_RIVER_NETWORK_PATH)
+                )["features"]
+            )
+        except (OSError, TypeError, ValueError) as exc:
+            app.logger.warning("Could not load custom river names: %s", exc)
     if DB_PATH.is_file():
         con = connect_db()
         has_stations = con.execute(
@@ -1203,18 +1208,35 @@ def region_boundaries():
 @app.route("/resources/network_edges.geojson")
 @login_required
 def river_network():
-    network = load_river_network(RIVER_NETWORK_PATH)
+    try:
+        network = normalize_river_network(load_river_network(RIVER_NETWORK_PATH))
+    except (OSError, TypeError, ValueError) as exc:
+        app.logger.exception("Could not load local river network")
+        return jsonify(
+            error="Не удалось загрузить локальную сеть рек.",
+            detail=str(exc),
+        ), 500
     if USER_RIVER_NETWORK_PATH.is_file():
-        custom_network = load_river_network(USER_RIVER_NETWORK_PATH)
-        custom_rivers = {
-            feature["properties"]["river"].casefold()
-            for feature in custom_network["features"]
-        }
-        network["features"] = [
-            feature
-            for feature in network["features"]
-            if feature["properties"]["river"].casefold() not in custom_rivers
-        ] + custom_network["features"]
+        try:
+            custom_network = normalize_river_network(
+                load_river_network(USER_RIVER_NETWORK_PATH)
+            )
+        except (OSError, TypeError, ValueError) as exc:
+            app.logger.exception("Could not load custom river network")
+            network["warning"] = (
+                "Добавленная сеть рек повреждена; показаны встроенные линии. "
+                f"Причина: {exc}"
+            )
+        else:
+            custom_rivers = {
+                feature["properties"]["river"].casefold()
+                for feature in custom_network["features"]
+            }
+            network["features"] = [
+                feature
+                for feature in network["features"]
+                if feature["properties"]["river"].casefold() not in custom_rivers
+            ] + custom_network["features"]
     return jsonify(network)
 
 
@@ -1487,23 +1509,50 @@ def export_table():
     if not station_ids and request.args.get("stations"):
         station_ids = request.args.get("stations", "").split(",")
     station_ids = list(dict.fromkeys(item for item in station_ids if item))
+    comparison = request.args.get("comparison", "objects")
+    indicator_codes = list(dict.fromkeys(request.args.getlist("indicator")))
     parameter = request.args.get("parameter", "discharge")
     series_type = request.args.get("series_type", "observed")
     date_from = request.args.get("from", "")
     date_to = request.args.get("to", "")
+    if comparison == "indicators":
+        if (
+            len(station_ids) != 1
+            or set(indicator_codes) != {"level_upper", "level_lower"}
+            or len(indicator_codes) != 2
+        ):
+            return "Для сравнения уровней выберите один гидроузел и оба бьефа.", 400
+        parameter = indicator_codes[0]
+    elif comparison != "objects":
+        return "Неизвестный режим сравнения.", 400
     try:
         con = observation_filters(station_ids, parameter, date_from, date_to, series_type)
     except ValueError as exc:
         return str(exc), 400
+    if comparison == "indicators":
+        station_type = con.execute(
+            "SELECT COALESCE(object_type,'hub') AS object_type "
+            "FROM stations WHERE station_id=?",
+            (station_ids[0],),
+        ).fetchone()
+        if station_type is None or station_type["object_type"] != "hub":
+            con.close()
+            return "Сравнение верхнего и нижнего бьефа доступно только для гидроузла.", 400
+    parameter_filter = (
+        f"o.parameter IN ({','.join('?' for _ in indicator_codes)})"
+        if comparison == "indicators"
+        else "o.parameter=?"
+    )
     query = (
         "SELECT s.display_name,s.river,s.source_istok,s.tp,p.label AS parameter_label,"
         "p.unit,o.date,o.value,o.series_type,o.quality_flag,o.quality_note "
         "FROM observations o JOIN stations s ON s.station_id=o.station "
         "JOIN parameters p ON p.code=o.parameter "
         f"WHERE o.station IN ({','.join('?' for _ in station_ids)}) "
-        "AND o.parameter=? AND o.series_type=?"
+        f"AND {parameter_filter} AND o.series_type=?"
     )
-    args = [*station_ids, parameter, series_type]
+    query_parameters = indicator_codes if comparison == "indicators" else [parameter]
+    args = [*station_ids, *query_parameters, series_type]
     if date_from:
         query += " AND o.date>=?"
         args.append(date_from)
@@ -1532,9 +1581,22 @@ def compare():
     if not station_ids:
         station_ids = request.args.get("stations", "").split(",")
     station_ids = list(dict.fromkeys(item for item in station_ids if item))
-    if len(station_ids) < 2:
+    comparison = request.args.get("comparison", "objects")
+    indicator_codes = list(dict.fromkeys(request.args.getlist("indicator")))
+    if comparison == "indicators":
+        if (
+            len(station_ids) != 1
+            or set(indicator_codes) != {"level_upper", "level_lower"}
+            or len(indicator_codes) != 2
+        ):
+            return "Для сравнения уровней выберите один гидроузел и оба бьефа.", 400
+    elif comparison != "objects":
+        return "Неизвестный режим сравнения.", 400
+    elif len(station_ids) < 2:
         return "Для сравнения отметьте минимум два объекта.", 400
     parameter = request.args.get("parameter", "discharge")
+    if comparison == "indicators":
+        parameter = indicator_codes[0]
     series_type = request.args.get("series_type", "observed")
     mode = request.args.get("mode", "timeseries")
     date_from = request.args.get("from", "")
@@ -1543,13 +1605,30 @@ def compare():
         con = observation_filters(station_ids, parameter, date_from, date_to, series_type)
     except ValueError as exc:
         return str(exc), 400
-    sql = (
-        "SELECT o.station,s.display_name,o.date,o.value "
-        "FROM observations o JOIN stations s ON s.station_id=o.station "
-        f"WHERE o.station IN ({','.join('?' for _ in station_ids)}) "
-        "AND o.parameter=? AND o.series_type=?"
+    if comparison == "indicators":
+        station_type = con.execute(
+            "SELECT COALESCE(object_type,'hub') AS object_type "
+            "FROM stations WHERE station_id=?",
+            (station_ids[0],),
+        ).fetchone()
+        if station_type is None or station_type["object_type"] != "hub":
+            con.close()
+            return "Сравнение верхнего и нижнего бьефа доступно только для гидроузла.", 400
+    parameter_filter = (
+        f"o.parameter IN ({','.join('?' for _ in indicator_codes)})"
+        if comparison == "indicators"
+        else "o.parameter=?"
     )
-    args = [*station_ids, parameter, series_type]
+    sql = (
+        "SELECT o.station,s.display_name,o.parameter,p.label AS parameter_label,"
+        "o.date,o.value "
+        "FROM observations o JOIN stations s ON s.station_id=o.station "
+        "JOIN parameters p ON p.code=o.parameter "
+        f"WHERE o.station IN ({','.join('?' for _ in station_ids)}) "
+        f"AND {parameter_filter} AND o.series_type=?"
+    )
+    query_parameters = indicator_codes if comparison == "indicators" else [parameter]
+    args = [*station_ids, *query_parameters, series_type]
     if date_from:
         sql += " AND o.date>=?"
         args.append(date_from)
@@ -1558,9 +1637,13 @@ def compare():
         args.append(date_to + " 23:59:59")
     sql += " ORDER BY o.date"
     frame = pd.read_sql_query(sql, con, params=args)
-    meta = con.execute(
-        "SELECT label,unit FROM parameters WHERE code=?", (parameter,)
-    ).fetchone()
+    meta = (
+        {"label": "Уровень", "unit": "м"}
+        if comparison == "indicators"
+        else con.execute(
+            "SELECT label,unit FROM parameters WHERE code=?", (parameter,)
+        ).fetchone()
+    )
     station_names = {
         row["station_id"]: row["display_name"]
         for row in con.execute(
@@ -1573,7 +1656,47 @@ def compare():
     if not frame.empty:
         frame["date"] = pd.to_datetime(frame["date"])
     fig, ax = plt.subplots(figsize=(8.8, 4), dpi=100)
-    if frame.empty or frame["station"].nunique() < 2:
+    if comparison == "indicators":
+        if frame.empty:
+            ax.text(
+                0.5,
+                0.5,
+                "Нет данных по обоим уровням за выбранный период",
+                ha="center",
+                va="center",
+            )
+        elif mode == "annual":
+            frame["year"] = frame["date"].dt.year
+            annual = frame.groupby(
+                ["parameter", "parameter_label", "year"], as_index=False
+            )["value"].mean()
+            for _, group in annual.groupby("parameter"):
+                label = group["parameter_label"].iloc[0]
+                ax.plot(
+                    group["year"],
+                    group["value"],
+                    marker="o",
+                    linewidth=1.8,
+                    label=label,
+                )
+            ax.set_xlabel("Год")
+            ax.set_title(
+                f"Межгодовое сравнение уровней: {station_names[station_ids[0]]}"
+            )
+        else:
+            for _, group in frame.groupby("parameter"):
+                label = group["parameter_label"].iloc[0]
+                ax.plot(group["date"], group["value"], linewidth=1.5, label=label)
+            configure_date_axis(ax, frame["date"], date_from, date_to)
+            ax.tick_params(axis="x", rotation=30)
+            ax.set_xlabel("Дата")
+            ax.set_title(
+                f"Верхний и нижний бьеф: {station_names[station_ids[0]]}"
+            )
+        ax.set_ylabel("Уровень, м")
+        if not frame.empty:
+            ax.legend(loc="best", fontsize=8)
+    elif frame.empty or frame["station"].nunique() < 2:
         present = set(frame["station"]) if not frame.empty else set()
         missing = [station_names[item] for item in station_ids if item not in present]
         message = "Нет данных для выбранного периода"
